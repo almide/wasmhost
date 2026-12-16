@@ -61,7 +61,7 @@ jobs:
           cat "$RUNNER_TEMP/forge.txt"
           grep -q "undefined function 'wasmhost.Preopen'" "$RUNNER_TEMP/forge.txt"
           grep -q "undefined function 'wasmhost.Guest'" "$RUNNER_TEMP/forge.txt"
-          grep -q "undefined function 'Preopen'" "$RUNNER_TEMP/forge.txt"
+          grep -q "cannot construct opaque type 'Preopen' outside its defining module" "$RUNNER_TEMP/forge.txt"
       - name: A program granted as the README says checks
         working-directory: ci/consumer
         run: almide check src/main.almd
