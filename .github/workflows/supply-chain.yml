@@ -52,6 +52,37 @@ jobs:
           cargo vet --output-format human 2>&1 | tee "$RUNNER_TEMP/vet.txt" || true
           cargo vet suggest 2>&1 | tee "$RUNNER_TEMP/suggest.txt" || true
           cp supply-chain/imports.lock "$RUNNER_TEMP/imports.lock" 2>/dev/null || true
+      # What each feature of a direct crate brings: the crates, and the
+      # unvetted ones among them, that go when that one feature is dropped.
+      - name: What each feature brings
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$RUNNER_TEMP/features.txt"
+          import os, re, shutil, subprocess, tempfile
+          unvetted = set(re.findall(r"^  (\S+):\S+ missing", open(os.environ["RUNNER_TEMP"] + "/vet.txt").read(), re.M))
+          base = open("Cargo.toml").read()
+          def crates(toml):
+              d = tempfile.mkdtemp()
+              open(d + "/Cargo.toml", "w").write(toml); open(d + "/lib.rs", "w").write("")
+              shutil.copy("Cargo.lock", d + "/Cargo.lock")
+              out = subprocess.run(["cargo", "tree", "-e", "normal", "--prefix", "none", "-f", "{p}", "--target", "all"],
+                                   cwd=d, capture_output=True, text=True, check=True).stdout
+              return {l.split()[0] for l in out.splitlines() if l.strip()}
+          everything = crates(base)
+          print(f"all: {len(everything)} crates, {len(everything & unvetted)} unvetted")
+          for line in base.splitlines():
+              m = re.match(r'^(\S+) = \{.*features = \[(.*?)\]', line)
+              if not m: continue
+              for f in re.findall(r'"([^"]+)"', m.group(2)):
+                  q = '"' + f + '"'
+                  shrunk = line.replace(q + ", ", "").replace(", " + q, "").replace(q, "")
+                  try:
+                      left = crates(base.replace(line, shrunk))
+                  except subprocess.CalledProcessError as e:
+                      print(f"{m.group(1)} -{f}: does not resolve"); continue
+                  gone = everything - left
+                  print(f"{m.group(1)} -{f}: {len(gone)} crates go, {len(gone & unvetted)} unvetted: {' '.join(sorted(gone & unvetted))}")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -62,3 +93,4 @@ jobs:
             ${{ runner.temp }}/vet.txt
             ${{ runner.temp }}/suggest.txt
             ${{ runner.temp }}/imports.lock
+            ${{ runner.temp }}/features.txt
