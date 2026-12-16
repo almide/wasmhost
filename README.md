@@ -95,15 +95,28 @@ bytes. Compiled code is not kept on disk in this version.
 ## Using it
 
 wasmhost brings native code (wasmtime, through `native/wasmhost_engine.rs`),
-so a program that depends on it grants it by name:
+so a program that depends on it grants it by name, and says what wasmhost may
+reach on its behalf: the directories it is to hand a guest (`FS.read`, and
+`FS.write` for `preopen_write`, with their places), and the program's stdout,
+which wasmhost flushes before a guest that shares it writes (`IO.stdout`):
 
 ```toml
 [dependencies]
 wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.1.0" }
 
 [permissions]
+allow = ["FS.read", "IO.stdout"]
+fs = { read = ["guest.wasm", "data"] }
 native = ["wasmhost"]
+
+[permissions.of.wasmhost]
+allow = ["FS.read", "IO.stdout"]
+fs = { read = ["data"] }
 ```
+
+CI checks a program granted this way (`ci/consumer/`), and one that tries to
+make a `Preopen` or a `Guest` itself, which the compiler refuses
+(`ci/forge/`).
 
 Running a guest is the `Wasm` capability: a guest reaches what its command
 opens to it, so a program that runs one holds that much. The Almide release
@@ -124,6 +137,12 @@ package replaces.
 | `native/wasmhost_engine.rs` | the wasmtime calls only: engines, compiling, linking WASI, a store under its limits, a run, the pool |
 | `spec/wasmhost_test.almd` | runs small WASI guests (assembled by `spec/guests/guests.py`) |
 | `review/` | provenance from almide/almide's `docs/wasmhost-package/` |
+| `ci/` | a program granted as above, and one that tries to forge a `Preopen` and a `Guest` |
+
+The Almide side is 295 lines (`src/mod.almd`); the Rust side is 619
+(`native/wasmhost_engine.rs`), three entry points (`run`, `prepare`,
+`invoke`) taking flat lists, numbers and bytes, and answering one byte frame
+that `src/mod.almd` reads. The Rust holds no `unsafe` code.
 
 ## License
 
