@@ -18,13 +18,13 @@ wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow",
 wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p1", "p2", "p3"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
-# What the package's own code and tests reach. The native code is its own
-# ("."); a program that depends on wasmhost grants it under its own
-# [permissions] native, and decides the directories (fs) it may hand a guest.
+# What the package's code reaches: the directories a Preopen judges (FS.read,
+# FS.write; which ones is the program's to say, since the package computes
+# none), this program's stdout, flushed before a guest that shares it writes
+# (IO.stdout), and its own native code ("."). A program that depends on
+# wasmhost grants these under its own [permissions] and
+# [permissions.of.wasmhost], with the directories it means.
 [permissions]
-allow = []
-native = ["."]
-
-[permissions.test]
 allow = ["FS.read", "FS.write", "IO.stdout"]
+native = ["."]
 fs = { read = ["*"], write = ["*"] }
