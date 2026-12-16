@@ -38,7 +38,7 @@ jobs:
           open("lib.rs", "w").write("")
           PY
           cp almide-native.lock Cargo.lock
-          hew Cargo.toml
+          sed -n '1,$p' Cargo.toml
           cargo metadata --locked --format-version 1 > /dev/null
       - name: Crates the lock holds
         run: |
