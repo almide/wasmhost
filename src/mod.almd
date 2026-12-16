@@ -168,7 +168,7 @@ effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
   check_guest("wasmhost.run", wasm)!
   check_command("wasmhost.run", c)!
   // What this program wrote comes before what a guest sharing its stdout writes.
-  io.print("")
+  if c.capture == 0 then io.print("") else ()
   let f = __engine_run(
     wasm,
     hash.sha256_hex(wasm),
@@ -232,6 +232,7 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
 /// Runs the prepared guest g to its end in a fresh instance, on the calling thread, with no network. err when the run cannot start.
 effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
   check_env("wasmhost.invoke", call.env)!
+  // A prepared guest may share this program's stdout: what the program wrote comes first.
   io.print("")
   let f = __engine_invoke(guest_handle(g), call.stdin ?? bytes.new(), names(call.env), values(call.env))
   let (kind, _, _, _, _) = frame_of(f)

@@ -12,6 +12,8 @@ env:
   # The archive's SHA-256 as the release published it; the release's own
   # checksum file is checked too.
   ALMIDE_SHA256: 46afd5ea1a8e5eaa49558c8af64da647f1b7167719cc47d1b5f375e3d81e52c1
+  # Refuse what [permissions] does not grant now, as the next release does.
+  ALMIDE_ENFORCE_PERMISSIONS: "1"
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -45,9 +47,9 @@ jobs:
           echo "$(dirname "$bin")" >> "$GITHUB_PATH"
       - run: almide --version && rustc --version
       - name: Check
-        run: almide check src/mod.almd
+        run: almide check --locked src/mod.almd
       - name: Test
-        run: almide test spec/
+        run: almide test --locked spec/
       - name: The lock the build resolved
         if: always()
         run: |
