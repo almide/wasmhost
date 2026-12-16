@@ -10,3 +10,10 @@ wasmhost = { path = "../.." }
 allow = ["FS.read", "IO.stdout"]
 fs = { read = ["guest.wasm", "data"] }
 native = ["wasmhost"]
+
+# What wasmhost may reach on this program's behalf: the directories it is to
+# hand a guest, and this program's stdout (flushed before a guest that shares
+# it writes).
+[permissions.of.wasmhost]
+allow = ["FS.read", "IO.stdout"]
+fs = { read = ["data"] }
