@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# A program that tries to make a Preopen and a Guest itself, from a string
+# and a number. CI expects `almide check` to refuse it: only preopen_read,
+# preopen_write and prepare make them.
+[package]
+name = "forge"
+version = "0.0.0"
+
+[dependencies]
+wasmhost = { path = "../.." }
+
+[permissions]
+allow = ["IO.stdout"]
+native = ["wasmhost"]

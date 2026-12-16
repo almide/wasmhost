@@ -50,6 +50,15 @@ jobs:
         run: almide check --locked src/mod.almd
       - name: Test
         run: almide test --locked spec/
+      - name: A program cannot make a Preopen or a Guest itself
+        working-directory: ci/forge
+        run: |
+          if almide check src/main.almd > "$RUNNER_TEMP/forge.txt" 2>&1; then
+            cat "$RUNNER_TEMP/forge.txt"
+            echo "a Preopen or a Guest was made outside wasmhost"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/forge.txt"
       - name: The lock the build resolved
         if: always()
         run: |
