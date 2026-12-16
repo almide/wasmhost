@@ -59,6 +59,12 @@ jobs:
             exit 1
           fi
           cat "$RUNNER_TEMP/forge.txt"
+          grep -q "undefined function 'wasmhost.Preopen'" "$RUNNER_TEMP/forge.txt"
+          grep -q "undefined function 'wasmhost.Guest'" "$RUNNER_TEMP/forge.txt"
+          grep -q "undefined function 'Preopen'" "$RUNNER_TEMP/forge.txt"
+      - name: A program granted as the README says checks
+        working-directory: ci/consumer
+        run: almide check src/main.almd
       - name: The lock the build resolved
         if: always()
         run: |

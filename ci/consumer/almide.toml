@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "consumer"
+version = "0.0.0"
+
+[dependencies]
+wasmhost = { path = "../.." }
+
+[permissions]
+allow = ["FS.read", "IO.stdout"]
+fs = { read = ["guest.wasm", "data"] }
+native = ["wasmhost"]

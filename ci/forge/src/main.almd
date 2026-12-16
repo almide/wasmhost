@@ -6,7 +6,8 @@ import wasmhost
 effect fn main() -> Unit = {
   let dir: wasmhost.Preopen = wasmhost.Preopen("w/etc\u{0}/etc")
   let g: wasmhost.Guest = wasmhost.Guest(1)
-  println(wasmhost.preopen_path(dir))
+  let bare: wasmhost.Preopen = Preopen("w/\u{0}/")
+  println(wasmhost.preopen_path(dir) + wasmhost.preopen_path(bare))
   let _ = g
   ()
 }
