@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: CI
+on:
+  push:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  ALMIDE_VERSION: v0.72.0-rc1
+  ALMIDE_ARCHIVE: almide-linux-x86_64.tar.gz
+  # The archive's SHA-256 as the release published it; the release's own
+  # checksum file is checked too.
+  ALMIDE_SHA256: 46afd5ea1a8e5eaa49558c8af64da647f1b7167719cc47d1b5f375e3d81e52c1
+  # Refuse what [permissions] does not grant now, as the next release does.
+  ALMIDE_ENFORCE_PERMISSIONS: "1"
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Almide's native builds need rustc 1.97 or newer.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.almide
+          key: ${{ runner.os }}-wasmhost-v1-${{ env.ALMIDE_VERSION }}-${{ hashFiles('almide.toml', 'almide-native.lock') }}
+          restore-keys: ${{ runner.os }}-wasmhost-v1-${{ env.ALMIDE_VERSION }}-
+      - name: Install Almide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/almide-dl"
+          mkdir -p "$dl" "$RUNNER_TEMP/almide"
+          gh release download "$ALMIDE_VERSION" -R almide/almide -D "$dl" -p "$ALMIDE_ARCHIVE" -p almide-checksums.sha256
+          (cd "$dl" && grep " $ALMIDE_ARCHIVE\$" almide-checksums.sha256 | sha256sum -c -)
+          echo "$ALMIDE_SHA256  $dl/$ALMIDE_ARCHIVE" | sha256sum -c -
+          tar -xzf "$dl/$ALMIDE_ARCHIVE" -C "$RUNNER_TEMP/almide"
+          bin="$(find "$RUNNER_TEMP/almide" -type f -name almide | head -n 1)"
+          test -x "$bin"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+      - run: almide --version && rustc --version
+      - name: Check
+        run: almide check --locked src/mod.almd
+      - name: Test
+        run: almide test --locked spec/
+      - name: A program cannot make a Preopen or a Guest itself
+        working-directory: ci/forge
+        run: |
+          if almide check src/main.almd > "$RUNNER_TEMP/forge.txt" 2>&1; then
+            cat "$RUNNER_TEMP/forge.txt"
+            echo "a Preopen or a Guest was made outside wasmhost"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/forge.txt"
+          grep -q "undefined function 'wasmhost.Preopen'" "$RUNNER_TEMP/forge.txt"
+          grep -q "undefined function 'wasmhost.Guest'" "$RUNNER_TEMP/forge.txt"
+          grep -q "cannot construct opaque type 'Preopen' outside its defining module" "$RUNNER_TEMP/forge.txt"
+      - name: A program granted as the README says checks
+        working-directory: ci/consumer
+        run: almide check src/main.almd
+      - name: The lock the build resolved
+        if: always()
+        run: |
+          git status --short
+          if [ -f almide-native.lock ]; then git diff --stat -- almide-native.lock; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: almide-native-lock
+          path: almide-native.lock
+          if-no-files-found: warn

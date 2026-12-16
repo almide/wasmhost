@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// A program that depends on wasmhost, granted as the README says. CI checks
+// it, so the README's grant is one the toolchain takes.
+import fs
+import wasmhost
+
+effect fn main() -> Unit = {
+  let wasm = fs.read_bytes("guest.wasm")!
+  let data = wasmhost.preopen_read("data", "/data")!
+  let run = wasmhost.run(wasm, wasmhost.GuestCommand { args: ["guest"], dirs: [data], capture: 65536, timeout_ms: 5000 })!
+  match run.ended {
+    Exited(code) => println("exit ${int.to_string(code)}: ${bytes.to_string(run.stdout) ?? ""}"),
+    PastDeadline => println("stopped at its deadline"),
+    OutOfFuel => println("stopped: its fuel is used up"),
+    Trapped(why) => println("trapped: ${why}"),
+  }
+}

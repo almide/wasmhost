@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// wasmhost run against small WASI 0.1 guests. Each guest is a core module
+// written out as hex; spec/guests/guests.py assembles them (run it to see or
+// change one).
+import fs
+import hex
+import self as wasmhost
+
+// A WASI 0.1 command whose _start returns at once.
+let EMPTY = "0061736d01000000010401600000030201000503010001071302066d656d6f72790200065f737461727400000a040102000b"
+
+// Calls proc_exit(7).
+let EXIT7 = "0061736d0100000001080260000060017f0002240116776173695f736e617073686f745f70726576696577310970726f635f657869740001030201000503010001071302066d656d6f72790200065f737461727400010a08010600410710000b"
+
+// Writes "hello\n" to stdout and "oops\n" to stderr, then returns.
+let HELLO = "0061736d01000000010c0260000060047f7f7f7f017f02230116776173695f736e617073686f745f70726576696577310866645f77726974650001030201000503010001071302066d656d6f72790200065f737461727400010a360134004100411036020041044106360200410141004101410810001a4120411836020041244105360200410241204101410810001a0b0b16020041100b0668656c6c6f0a0041180b056f6f70730a"
+
+// Loops forever.
+let SPIN = "0061736d01000000010401600000030201000503010001071302066d656d6f72790200065f737461727400000a0901070003400c000b0b"
+
+// Grows its memory by 256 pages (16 MiB): exit 3 when that is refused, else exit 0.
+let GROW = "0061736d0100000001080260000060017f0002240116776173695f736e617073686f745f70726576696577310970726f635f657869740001030201000503010001071302066d656d6f72790200065f737461727400010a170115004180024000417f460440410310000b410010000b"
+
+// Opens in.txt in the directory at fd 3 and copies it to stdout; exit 9 when it cannot open it.
+let READER = "0061736d0100000001250560000060017f0060047f7f7f7f017f60047f7f7f7f017f60097f7f7f7f7f7e7e7f7f017f028a010416776173695f736e617073686f745f70726576696577310970726f635f65786974000116776173695f736e617073686f745f70726576696577310866645f7772697465000216776173695f736e617073686f745f70726576696577310766645f72656164000316776173695f736e617073686f745f707265766965773109706174685f6f70656e0004030201000503010001071302066d656d6f72790200065f737461727400040a6e016c004103410041c0004106410042024200410041e4001003454100460440410910000b41c80141800836020041cc0141800236020041e40028020041c801410141ac0210021a41d00141800836020041d40141ac02280200360200410141d001410141b00210011a410010000b0b0d010041c0000b06696e2e747874"
+
+// Creates out.txt in the directory at fd 3 and writes "x" to it; exit 1 when it cannot create it.
+let WRITER = "0061736d01000000011d0460000060017f0060047f7f7f7f017f60097f7f7f7f7f7e7e7f7f017f02690316776173695f736e617073686f745f70726576696577310970726f635f65786974000116776173695f736e617073686f745f70726576696577310866645f7772697465000216776173695f736e617073686f745f707265766965773109706174685f6f70656e0003030201000503010001071302066d656d6f72790200065f737461727400030a4c014a004103410041c0004107410142c0004200410041e4001002454100460440410110000b41c80141d00036020041cc01410136020041e40028020041c801410141ac0210011a410010000b0b15020041c0000b076f75742e7478740041d0000b0178"
+
+// Copies up to 256 bytes of stdin to stdout.
+let ECHO = "0061736d0100000001180460000060017f0060047f7f7f7f017f60047f7f7f7f017f02670316776173695f736e617073686f745f70726576696577310970726f635f65786974000116776173695f736e617073686f745f70726576696577310866645f7772697465000216776173695f736e617073686f745f70726576696577310766645f726561640003030201000503010001071302066d656d6f72790200065f737461727400030a4901470041c80141800836020041cc01418002360200410041c801410141ac0210021a41d00141800836020041d40141ac02280200360200410141d001410141b00210011a410010000b"
+
+fn guest(text: String) -> Result[Bytes, String] = hex.decode(text)
+
+fn text_of(b: Bytes) -> String = bytes.to_string(b) ?? "<not UTF-8>"
+
+test "a module whose _start returns exits 0" {
+  let run = wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand {})!
+  assert_eq(run.ended, wasmhost.Exited(0))
+}
+
+test "the guest's exit code comes back" {
+  let run = wasmhost.run(guest(EXIT7)!, wasmhost.GuestCommand {})!
+  assert_eq(run.ended, wasmhost.Exited(7))
+}
+
+test "stdout and stderr are captured when asked" {
+  let run = wasmhost.run(guest(HELLO)!, wasmhost.GuestCommand { capture: 1024 })!
+  assert_eq(run.ended, wasmhost.Exited(0))
+  assert_eq(text_of(run.stdout), "hello\n")
+  assert_eq(text_of(run.stderr), "oops\n")
+}
+
+test "fuel stops a guest that does not end" {
+  let run = wasmhost.run(guest(SPIN)!, wasmhost.GuestCommand { fuel: 100000 })!
+  assert_eq(run.ended, wasmhost.OutOfFuel)
+}
+
+test "a deadline stops a guest that does not end" {
+  let run = wasmhost.run(guest(SPIN)!, wasmhost.GuestCommand { timeout_ms: 200 })!
+  assert_eq(run.ended, wasmhost.PastDeadline)
+}
+
+test "a memory ceiling refuses growth past it" {
+  let held = wasmhost.run(guest(GROW)!, wasmhost.GuestCommand { memory_bytes: 1048576 })!
+  assert_eq(held.ended, wasmhost.Exited(3))
+  let free = wasmhost.run(guest(GROW)!, wasmhost.GuestCommand {})!
+  assert_eq(free.ended, wasmhost.Exited(0))
+}
+
+test "a directory is reached only as it is granted" {
+  let dir = fs.create_temp_dir("wasmhost-test")!
+  fs.write_bytes(dir + "/in.txt", bytes.from_string("from the host\n"))!
+  // No directory: fd 3 is nothing.
+  let none_given = wasmhost.run(guest(READER)!, wasmhost.GuestCommand { capture: 1024 })!
+  assert_eq(none_given.ended, wasmhost.Exited(9))
+  // Read-only: read, and not written.
+  let ro = wasmhost.preopen_read(dir, "/data")!
+  assert(wasmhost.preopen_is_readonly(ro))
+  assert_eq(wasmhost.preopen_path(ro), "/data")
+  let read = wasmhost.run(guest(READER)!, wasmhost.GuestCommand { capture: 1024, dirs: [ro] })!
+  assert_eq(read.ended, wasmhost.Exited(0))
+  assert_eq(text_of(read.stdout), "from the host\n")
+  let refused = wasmhost.run(guest(WRITER)!, wasmhost.GuestCommand { dirs: [ro] })!
+  assert_eq(refused.ended, wasmhost.Exited(1))
+  assert(not fs.exists(dir + "/out.txt"))
+  // Read-write: written.
+  let rw = wasmhost.preopen_write(dir, "/data")!
+  assert(not wasmhost.preopen_is_readonly(rw))
+  let wrote = wasmhost.run(guest(WRITER)!, wasmhost.GuestCommand { dirs: [rw] })!
+  assert_eq(wrote.ended, wasmhost.Exited(0))
+  assert_eq(fs.read_text(dir + "/out.txt")!, "x")
+  fs.remove_all(dir)!
+}
+
+test "a directory that cannot be listed is no preopen" {
+  assert(result.is_err(wasmhost.preopen_read("/nonexistent/wasmhost-test", "/data")))
+  assert(result.is_err(wasmhost.preopen_read("/tmp", "")))
+}
+
+test "a prepared guest is invoked again and again, each call with its own stdin" {
+  match wasmhost.prepare(guest(ECHO)!, wasmhost.GuestCommand { capture: 1024 }, 2)! {
+    Ready(g) => {
+      match wasmhost.invoke(g, wasmhost.GuestCall { stdin: some(bytes.from_string("one")) })! {
+        Finished(run) => {
+          assert_eq(run.ended, wasmhost.Exited(0))
+          assert_eq(text_of(run.stdout), "one")
+        },
+        PoolFull => assert(false),
+      }
+      match wasmhost.invoke(g, wasmhost.GuestCall { stdin: some(bytes.from_string("two")) })! {
+        Finished(run) => {
+          assert_eq(run.ended, wasmhost.Exited(0))
+          assert_eq(text_of(run.stdout), "two")
+        },
+        PoolFull => assert(false),
+      }
+    },
+    DoesNotFit(why) => assert_eq(why, ""),
+  }
+}
+
+test "a command that is not valid does not start" {
+  assert(result.is_err(wasmhost.run(bytes.from_string("not wasm"), wasmhost.GuestCommand {})))
+  assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { capture: -1 })))
+  assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { env: [("A=B", "c")] })))
+  assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { stdin: some(bytes.new()), inherit_stdin: true })))
+  assert(result.is_err(wasmhost.prepare(guest(ECHO)!, wasmhost.GuestCommand { stdin: some(bytes.new()) }, 0)))
+}

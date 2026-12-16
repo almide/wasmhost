@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# wasmhost: run a WebAssembly guest from an Almide program, on wasmtime.
+# The Almide side (src/) decides everything; native/wasmhost_engine.rs only
+# makes the wasmtime calls a decision needs.
+[package]
+name = "wasmhost"
+version = "0.1.0"
+
+# The wasmtime the archived stdlib module was written against (51.0.1, the
+# same features), and the WASI it links a guest to. v0.1 gives a guest no
+# network, so wasmtime-wasi-http and the crates of outgoing requests and of a
+# served component (hyper, http, rustls, tokio-rustls, webpki-roots,
+# libcrux-ml-kem) are not taken; sha2 and rustix kept compiled code on disk,
+# which v0.1 does not do.
+[native-deps]
+wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "runtime", "component-model", "component-model-async", "threads", "std"] }
+wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p1", "p2", "p3"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+# What the package's code reaches: the directories a Preopen judges (FS.read,
+# FS.write; which ones is the program's to say, since the package computes
+# none), this program's stdout, flushed before a guest that shares it writes
+# (IO.stdout), and its own native code ("."). A program that depends on
+# wasmhost grants these under its own [permissions] and
+# [permissions.of.wasmhost], with the directories it means.
+[permissions]
+allow = ["FS.read", "FS.write", "IO.stdout"]
+native = ["."]
+fs = { read = ["*"], write = ["*"] }
