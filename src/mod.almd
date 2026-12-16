@@ -285,10 +285,10 @@ local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
 // ── The engine (native/wasmhost_engine.rs) ──
 
 @extern(rust, "wasmhost_engine", "run")
-local effect fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int) -> Bytes = _
+local fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int) -> Bytes = _
 
 @extern(rust, "wasmhost_engine", "prepare")
-local effect fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, slots: Int) -> Bytes = _
+local fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, slots: Int) -> Bytes = _
 
 @extern(rust, "wasmhost_engine", "invoke")
-local effect fn __engine_invoke(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String]) -> Bytes = _
+local fn __engine_invoke(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String]) -> Bytes = _
