@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# What the published cargo-vet audits cover of the crates almide-native.lock
+# locks, and what is left. It reports; it does not fail yet, because the
+# review record does not claim `no_malice` until nothing is left.
+name: Supply chain
+on:
+  push:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  CARGO_VET_VERSION: 0.10.5
+jobs:
+  vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Install cargo-vet
+        run: cargo install cargo-vet --version "$CARGO_VET_VERSION" --locked
+      # The Cargo project almide makes for the native side: the crates of
+      # almide.toml's [native-deps], locked by almide-native.lock.
+      - name: The native side as a Cargo project
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          text = open("almide.toml").read()
+          deps = re.search(r"^\[native-deps\]\n(.*?)(?=^\[|\Z)", text, re.M | re.S).group(1)
+          deps = "\n".join(l for l in deps.splitlines() if l.strip() and not l.lstrip().startswith("#"))
+          open("Cargo.toml", "w").write(
+              '[package]\nname = "almide-native-deps"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n'
+              '[lib]\npath = "lib.rs"\n\n[dependencies]\n' + deps + "\n")
+          open("lib.rs", "w").write("")
+          PY
+          cp almide-native.lock Cargo.lock
+          hew Cargo.toml
+          cargo metadata --locked --format-version 1 > /dev/null
+      - name: Crates the lock holds
+        run: |
+          set -euo pipefail
+          cargo tree --locked -e normal --prefix none -f '{p}' | sort -u > "$RUNNER_TEMP/crates.txt"
+          wc -l < "$RUNNER_TEMP/crates.txt"
+          cargo tree --locked -e normal,features > "$RUNNER_TEMP/tree-features.txt"
+      - name: What the audits cover
+        run: |
+          set -uo pipefail
+          cargo vet --output-format human 2>&1 | tee "$RUNNER_TEMP/vet.txt" || true
+          cargo vet suggest 2>&1 | tee "$RUNNER_TEMP/suggest.txt" || true
+          cp supply-chain/imports.lock "$RUNNER_TEMP/imports.lock" 2>/dev/null || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: supply-chain-report
+          path: |
+            ${{ runner.temp }}/crates.txt
+            ${{ runner.temp }}/tree-features.txt
+            ${{ runner.temp }}/vet.txt
+            ${{ runner.temp }}/suggest.txt
+            ${{ runner.temp }}/imports.lock
