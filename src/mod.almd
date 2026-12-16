@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// wasmhost: runs a WebAssembly guest from this program, on wasmtime.
+//
+// A guest is a WASI command: a core module that exports `_start` (WASI 0.1),
+// or a component that exports `wasi:cli/run` (WASI 0.2 or 0.3). Its settings
+// are one record, `GuestCommand`, and each field opens one thing: a field left
+// at its default opens nothing. A guest given only its bytes runs with no
+// arguments, no environment, no stdin, no directory, no network and no limit.
+// This version gives a guest no network at all: no socket, no name lookup,
+// no wasi:http (a component that imports it does not start).
+//
+// Everything that decides is here: what each field means, whether the
+// settings are valid, the digest a compiled guest is found again by, and what
+// an ending is. native/wasmhost_engine.rs only makes the wasmtime calls.
+import fs
+import hash
+import hex
+import io
+
+/// A guest's settings. Each field opens one thing and its default opens nothing: no arguments (args[0] is the guest's own name), no environment, a closed stdin, no directory (dirs takes preopen_read / preopen_write values), no limit. capture 0 gives the guest this process's stdout and stderr; above 0 each is kept, up to that many bytes, and returned. memory_bytes, fuel and timeout_ms 0 mean no ceiling.
+type GuestCommand = {
+  args: List[String] = [],
+  env: List[(String, String)] = [],
+  stdin: Bytes? = none,
+  inherit_stdin: Bool = false,
+  capture: Int = 0,
+  dirs: List[Preopen] = [],
+  memory_bytes: Int = 0,
+  fuel: Int = 0,
+  timeout_ms: Int = 0,
+}
+
+/// How a guest's run ended: its own exit code, its deadline, its fuel used up, or a trap and what it says.
+type GuestEnd = | Exited(Int) | PastDeadline | OutOfFuel | Trapped(String)
+
+/// A finished run: how it ended, and what the guest wrote when the command captured it (empty otherwise).
+type GuestRun = { ended: GuestEnd, stdout: Bytes, stderr: Bytes }
+
+// ── Directories ──
+// A directory handed to a guest whole. Only preopen_read and preopen_write
+// make one, and each judges the directory as the fs calls it stands for are
+// judged: a read-only one is listed, a read-write one is also made (where it
+// already is, which changes nothing). So `[permissions] fs` refuses one
+// outside its scope here, with the refusal every fs call gives, and the
+// capability it reaches is charged to the program that makes it. Its text
+// is its mode ("r" or "w"), then the host path and the guest path apart by a
+// NUL, which no path holds.
+/// A directory of this machine as a guest sees it at its guest path; made by preopen_read or preopen_write.
+mod type Preopen = String
+
+/// host as a directory a guest sees at guest and only reads; err if host cannot be listed, outside [permissions] fs.read included.
+effect fn preopen_read(host: String, guest: String) -> Result[Preopen, String] = {
+  check_paths("wasmhost.preopen_read", host, guest)!
+  let _ = fs.list_dir(host)!
+  ok(Preopen("r" + host + "\u{0}" + guest))
+}
+
+/// host as a directory a guest sees at guest and may change; err if host cannot be listed and written, outside [permissions] fs.write included.
+effect fn preopen_write(host: String, guest: String) -> Result[Preopen, String] = {
+  check_paths("wasmhost.preopen_write", host, guest)!
+  let _ = fs.list_dir(host)!
+  fs.mkdir_p(host)!
+  ok(Preopen("w" + host + "\u{0}" + guest))
+}
+
+local fn check_paths(call: String, host: String, guest: String) -> Unit! = {
+  guard host != "" else err("${call}: the host directory is empty")
+  guard guest != "" else err("${call}: the guest path is empty")
+  guard not string.contains(host, "\u{0}") and not string.contains(guest, "\u{0}") else err("${call}: a path holds a NUL")
+  ()
+}
+
+local fn preopen_text(p: Preopen) -> String = match p {
+  Preopen(t) => t,
+}
+
+local fn preopen_host(p: Preopen) -> String = {
+  let t = string.drop(preopen_text(p), 1)
+  string.take(t, string.index_of(t, "\u{0}") ?? string.len(t))
+}
+
+local fn preopen_guest(p: Preopen) -> String = {
+  let t = string.drop(preopen_text(p), 1)
+  string.drop(t, (string.index_of(t, "\u{0}") ?? string.len(t)) + 1)
+}
+
+local fn preopen_readonly(p: Preopen) -> Bool = string.starts_with(preopen_text(p), "r")
+
+/// The guest path a preopen is seen at.
+fn preopen_path(p: Preopen) -> String = preopen_guest(p)
+
+/// Whether a guest only reads the directory.
+fn preopen_is_readonly(p: Preopen) -> Bool = preopen_readonly(p)
+
+// ── Checking a command ──
+
+local fn check_guest(call: String, wasm: Bytes) -> Unit! = {
+  guard bytes.len(wasm) >= 8 and hex.encode(bytes.slice(wasm, 0, 4)) == "0061736d" else err("${call}: the bytes are not WebAssembly (no \\0asm preamble)")
+  ()
+}
+
+local fn check_count(call: String, name: String, n: Int) -> Unit! = {
+  guard n >= 0 else err("${call}: ${name} is ${int.to_string(n)}; it is 0 (none) or more")
+  ()
+}
+
+local fn check_text(call: String, what: String, text: String) -> Unit! = {
+  guard not string.contains(text, "\u{0}") else err("${call}: ${what} holds a NUL")
+  ()
+}
+
+local fn check_env(call: String, env: List[(String, String)]) -> Unit! = {
+  for pair in env {
+    let (name, value) = pair
+    guard name != "" else err("${call}: an environment variable has no name")
+    guard not string.contains(name, "=") else err("${call}: the environment variable name '${name}' holds '='")
+    check_text(call, "the environment variable ${name}", name + value)!
+  }
+  ()
+}
+
+local fn check_dirs(call: String, dirs: List[Preopen]) -> Unit! = {
+  var seen: List[String] = []
+  for d in dirs {
+    let guest = preopen_guest(d)
+    guard not list.contains(seen, guest) else err("${call}: two directories are given at the guest path ${guest}")
+    list.push(seen, guest)
+  }
+  ()
+}
+
+local fn check_command(call: String, c: GuestCommand) -> Unit! = {
+  check_count(call, "capture", c.capture)!
+  check_count(call, "memory_bytes", c.memory_bytes)!
+  check_count(call, "fuel", c.fuel)!
+  check_count(call, "timeout_ms", c.timeout_ms)!
+  guard not (c.inherit_stdin and c.stdin != none) else err("${call}: stdin is given and inherited; it is one or the other")
+  for arg in c.args {
+    check_text(call, "an argument", arg)!
+  }
+  check_env(call, c.env)!
+  check_dirs(call, c.dirs)!
+  ()
+}
+
+// ── Running ──
+
+local fn names(pairs: List[(String, String)]) -> List[String] = pairs |> list.map((pair) => pair.0)
+
+local fn values(pairs: List[(String, String)]) -> List[String] = pairs |> list.map((pair) => pair.1)
+
+local fn dir_hosts(dirs: List[Preopen]) -> List[String] = dirs |> list.map((d) => preopen_host(d))
+
+local fn dir_guests(dirs: List[Preopen]) -> List[String] = dirs |> list.map((d) => preopen_guest(d))
+
+local fn dir_readonly(dirs: List[Preopen]) -> List[Bool] = dirs |> list.map((d) => preopen_readonly(d))
+
+// How the engine gives the guest its stdin: 0 closed, 1 this process's, 2 the
+// bytes given.
+local fn stdin_mode(c: GuestCommand) -> Int =
+  if c.stdin != none then 2
+  else if c.inherit_stdin then 1
+  else 0
+
+/// Runs the guest wasm to its end under c. Any ending is ok, a trap included; err when the run cannot start: bytes that are not a guest, a guest that is not a WASI command, settings that are not valid, a directory that cannot be opened.
+effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
+  check_guest("wasmhost.run", wasm)!
+  check_command("wasmhost.run", c)!
+  // What this program wrote comes before what a guest sharing its stdout writes.
+  io.print("")
+  let f = __engine_run(
+    wasm,
+    hash.sha256_hex(wasm),
+    c.args,
+    names(c.env),
+    values(c.env),
+    stdin_mode(c),
+    c.stdin ?? bytes.new(),
+    c.capture,
+    dir_hosts(c.dirs),
+    dir_guests(c.dirs),
+    dir_readonly(c.dirs),
+    c.memory_bytes,
+    c.fuel,
+    c.timeout_ms,
+  )
+  finished("wasmhost.run", f)
+}
+
+// ── A guest prepared once and invoked many times ──
+
+/// A guest compiled and linked by prepare, to be run by invoke. Only prepare makes one.
+mod type Guest = Int
+
+/// Whether a guest was prepared: ready to be invoked, or it does not fit the pool its instances would come from and why (a 64-bit memory, or more memories, tables or instances than a slot has). One that does not fit can still be run with run.
+type GuestFit = | Ready(Guest) | DoesNotFit(String)
+
+/// What one run of a prepared guest is given besides its command: its stdin (none: empty), and variables added to its environment.
+type GuestCall = { stdin: Bytes? = none, env: List[(String, String)] = [] }
+
+/// What came of invoking a prepared guest: a finished run, or nothing was run because as many of its instances as there may be are in use.
+type GuestInvoked = | Finished(GuestRun) | PoolFull
+
+/// Compiles and links the guest wasm once, to be run under c by each invoke of the guest it gives: at most slots at a time, 0 for as many as the pool holds. Its stdin comes with each call, so c gives none. err when run could not start it either.
+effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, String] = {
+  check_guest("wasmhost.prepare", wasm)!
+  check_command("wasmhost.prepare", c)!
+  check_count("wasmhost.prepare", "slots", slots)!
+  guard c.stdin == none and not c.inherit_stdin else err("wasmhost.prepare: a prepared guest's stdin comes with each call (GuestCall.stdin), not from its command")
+  let f = __engine_prepare(
+    wasm,
+    hash.sha256_hex(wasm),
+    c.args,
+    names(c.env),
+    values(c.env),
+    c.capture,
+    dir_hosts(c.dirs),
+    dir_guests(c.dirs),
+    dir_readonly(c.dirs),
+    c.memory_bytes,
+    c.fuel,
+    c.timeout_ms,
+    slots,
+  )
+  let (kind, number, text, _, _) = frame_of(f)
+  if kind == 6 then ok(Ready(Guest(number)))
+  else if kind == 7 then ok(DoesNotFit(text))
+  else err("wasmhost.prepare: ${text}")
+}
+
+/// Runs the prepared guest g to its end in a fresh instance, on the calling thread, with no network. err when the run cannot start.
+effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
+  check_env("wasmhost.invoke", call.env)!
+  io.print("")
+  let f = __engine_invoke(guest_handle(g), call.stdin ?? bytes.new(), names(call.env), values(call.env))
+  let (kind, _, _, _, _) = frame_of(f)
+  if kind == 4 then ok(PoolFull)
+  else {
+    let done = finished("wasmhost.invoke", f)!
+    ok(Finished(done))
+  }
+}
+
+local fn guest_handle(g: Guest) -> Int = match g {
+  Guest(n) => n,
+}
+
+// ── What the engine answers ──
+// One frame of cells, each an i64 LE length and that many bytes: the kind and
+// a number as eight-byte i64 LE cells, then a text, stdout and stderr. The
+// kinds are listed in native/wasmhost_engine.rs.
+
+local fn cell_at(f: Bytes, pos: Int) -> (Bytes, Int) = {
+  let n = bytes.get_i64_le(f, pos) ?? 0
+  (bytes.slice(f, pos + 8, pos + 8 + n), pos + 8 + n)
+}
+
+local fn number_of(cell: Bytes) -> Int = bytes.get_i64_le(cell, 0) ?? 0
+
+local fn frame_of(f: Bytes) -> (Int, Int, String, Bytes, Bytes) = {
+  let (kind, p1) = cell_at(f, 0)
+  let (number, p2) = cell_at(f, p1)
+  let (said, p3) = cell_at(f, p2)
+  let (written, p4) = cell_at(f, p3)
+  let (warned, _) = cell_at(f, p4)
+  (number_of(kind), number_of(number), bytes.to_string(said) ?? "", written, warned)
+}
+
+/// What a kind of ending and its number and text mean.
+local fn ending(kind: Int, number: Int, text: String) -> GuestEnd = match kind {
+  0 => Exited(number),
+  1 => PastDeadline,
+  2 => OutOfFuel,
+  _ => Trapped(text),
+}
+
+local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
+  let (kind, number, text, written, warned) = frame_of(f)
+  if kind >= 0 and kind <= 3 then ok(GuestRun { ended: ending(kind, number, text), stdout: written, stderr: warned })
+  else if kind == 5 then err("${call}: ${text}")
+  else err("${call}: the engine answered an unknown kind ${int.to_string(kind)}")
+}
+
+// ── The engine (native/wasmhost_engine.rs) ──
+
+@extern(rust, "wasmhost_engine", "run")
+local effect fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int) -> Bytes = _
+
+@extern(rust, "wasmhost_engine", "prepare")
+local effect fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, slots: Int) -> Bytes = _
+
+@extern(rust, "wasmhost_engine", "invoke")
+local effect fn __engine_invoke(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String]) -> Bytes = _
