@@ -4,7 +4,9 @@
 // written out as hex; spec/guests/guests.py assembles them (run it to see or
 // change one).
 import fs
+import hash
 import hex
+import process
 import self as wasmhost
 
 // A WASI 0.1 command whose _start returns at once.
@@ -127,4 +129,106 @@ test "a command that is not valid does not start" {
   assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { env: [("A=B", "c")] })))
   assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { stdin: some(bytes.new()), inherit_stdin: true })))
   assert(result.is_err(wasmhost.prepare(guest(ECHO)!, wasmhost.GuestCommand { stdin: some(bytes.new()) }, 0)))
+}
+
+// ── Compiled code kept on disk ──
+
+// EMPTY with a custom section named `seed`: another guest, which runs the
+// same, compiled and kept under a digest of its own.
+effect fn variant(seed: String) -> Bytes = {
+  let name = bytes.from_string(seed)
+  let section = bytes.from_list([0, bytes.len(name) + 1, bytes.len(name)]) + name
+  guest(EMPTY)! + section
+}
+
+// Runs 33 guests this process has not compiled, so the code it keeps itself
+// (32 guests at most) no longer holds any guest run before.
+effect fn forget(seed: String) -> Unit = {
+  for n in 0..<33 {
+    let _ = wasmhost.run(variant("${seed}-${int.to_string(n)}")!, wasmhost.GuestCommand {})!
+  }
+  ()
+}
+
+effect fn kept_files(dir: String) -> List[String] = fs.list_dir(dir)! |> list.filter((name) => string.ends_with(name, ".cwasm") or string.ends_with(name, ".part"))
+
+test "a guest's compiled code is kept in compiled_dir and loaded by the next run" {
+  let dir = fs.create_temp_dir("wasmhost-kept")!
+  let kept = wasmhost.preopen_write(dir, "/compiled")!
+  let g = variant("kept-a")!
+  let first = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  assert_eq(first.ended, wasmhost.Exited(0))
+  let files = kept_files(dir)!
+  assert_eq(list.len(files), 1)
+  let file = list.get(files, 0) ?? ""
+  assert(string.starts_with(file, "module-${hash.sha256_hex(g)}-"))
+  let written = fs.stat("${dir}/${file}")!
+  forget("kept-a")!
+  // Loaded, not compiled and written again: the same file.
+  let again = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  assert_eq(again.ended, wasmhost.Exited(0))
+  assert_eq(kept_files(dir)!, [file])
+  assert_eq(fs.stat("${dir}/${file}")!.inode, written.inode)
+  fs.remove_all(dir)!
+}
+
+test "a kept file that is damaged, or that others may write, is passed over and replaced" {
+  let dir = fs.create_temp_dir("wasmhost-kept")!
+  let kept = wasmhost.preopen_write(dir, "/compiled")!
+  let a = variant("damaged-a")!
+  let _ = wasmhost.run(a, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  let made = list.get(kept_files(dir)!, 0) ?? ""
+  // The name's last part is the engine's; another guest of the same engine
+  // is kept under its own digest and that part.
+  let engine = string.drop(made, string.len("module-${hash.sha256_hex(a)}-"))
+  let b = variant("damaged-b")!
+  let b_file = "${dir}/module-${hash.sha256_hex(b)}-${engine}"
+  fs.write_bytes(b_file, bytes.from_string("not compiled code, and no sum"))!
+  let ran = wasmhost.run(b, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  assert_eq(ran.ended, wasmhost.Exited(0))
+  assert(fs.stat(b_file)!.size > 100)
+  // A whole file the group may write is not loaded either.
+  let before = fs.stat("${dir}/${made}")!
+  let _ = process.exec("chmod", ["g+w", "${dir}/${made}"])!
+  forget("damaged")!
+  let again = wasmhost.run(a, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  assert_eq(again.ended, wasmhost.Exited(0))
+  assert(fs.stat("${dir}/${made}")!.inode != before.inode)
+  // Nothing half written is left behind.
+  assert_eq(list.len(kept_files(dir)!), 2)
+  fs.remove_all(dir)!
+}
+
+test "a read-only compiled_dir is loaded from and never written" {
+  let dir = fs.create_temp_dir("wasmhost-kept")!
+  let kept = wasmhost.preopen_read(dir, "/compiled")!
+  let run = wasmhost.run(variant("readonly")!, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  assert_eq(run.ended, wasmhost.Exited(0))
+  assert_eq(kept_files(dir)!, [])
+  fs.remove_all(dir)!
+}
+
+test "a prepared guest's code is kept too" {
+  let dir = fs.create_temp_dir("wasmhost-kept")!
+  let kept = wasmhost.preopen_write(dir, "/compiled")!
+  match wasmhost.prepare(variant("prepared")!, wasmhost.GuestCommand { compiled_dir: some(kept) }, 1)! {
+    Ready(_) => assert_eq(list.len(kept_files(dir)!), 1),
+    DoesNotFit(why) => assert_eq(why, ""),
+  }
+  fs.remove_all(dir)!
+}
+
+test "runs that start together, with one compiled_dir, all run and leave one whole file" {
+  let dir = fs.create_temp_dir("wasmhost-kept")!
+  let kept = wasmhost.preopen_write(dir, "/compiled")!
+  let g = variant("together")!
+  let runs = fan.map([1, 2, 3, 4, 5, 6, 7, 8], (n) => wasmhost.run(g, wasmhost.GuestCommand { args: ["together", int.to_string(n)], compiled_dir: some(kept) }))!
+  for run in runs {
+    assert_eq(run.ended, wasmhost.Exited(0))
+  }
+  assert_eq(list.len(kept_files(dir)!), 1)
+  forget("together")!
+  let again = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  assert_eq(again.ended, wasmhost.Exited(0))
+  fs.remove_all(dir)!
 }

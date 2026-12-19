@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// wasmhost.run_with: a guest's socket uses, name lookups and outgoing
+// wasi:http requests, each answered by the policy's functions on this
+// thread. The guests are the Almide programs in spec/guests/net/, built to
+// WASI 0.3 components before the tests run (CI does it; see the README):
+//   fetch URL       POSTs "payload" with an x-guest header to URL and prints
+//                   "<status> <x-echo header> <body>"
+//   dial HOST PORT  connects, prints "connected"
+//   look NAME       prints the addresses NAME is told to have
+// The far end is spec/guests/server.py on 127.0.0.1, which echoes the
+// x-secret header it was sent in an x-echo header and in its body.
+import fs
+import process
+import self as wasmhost
+
+effect fn guest(name: String) -> Bytes = {
+  let file = "spec/guests/net/${name}.wasm"
+  guard fs.exists(file) else err("${file} is not built: build spec/guests/net/*.almd with `almide build --target wasm` first")
+  fs.read_bytes(file)!
+}
+
+fn said(b: Bytes) -> String = string.trim(bytes.to_string_lossy(b))
+
+/// The echo server, and the port it listens on.
+effect fn server() -> (process.ProcessChild, Int) = {
+  let child = process.start(process.ProcessCommand { cmd: "python3", args: ["spec/guests/server.py"] })!
+  var out = ""
+  while not string.contains(out, "\n") {
+    out = out + process.read_new_stdout(child)!
+  }
+  (child, int.parse(string.trim(out)) ?? 0)
+}
+
+fn ended(run: wasmhost.GuestRun) -> String = match run.ended {
+  Exited(code) => "exited ${int.to_string(code)}",
+  PastDeadline => "past its deadline",
+  OutOfFuel => "out of fuel",
+  Trapped(why) => "trapped: ${why}",
+}
+
+effect fn no_socket(used: String, address: String, port: Int) -> wasmhost.GuestSocket = Deny
+
+effect fn no_lookup(name: String) -> List[String]? = none
+
+effect fn no_request(r: wasmhost.GuestRequest) -> wasmhost.GuestReply = Refuse
+
+effect fn nothing_sent(r: wasmhost.GuestRequest, s: wasmhost.GuestSent) -> Unit = ()
+
+let CLOSED = wasmhost.GuestPolicy { sockets: false, lookups: false, socket: no_socket, lookup: no_lookup, request: no_request, sent: nothing_sent }
+
+test "a request sent on reaches the addresses the policy gives, with its headers, and the response comes back with the secret put back" {
+  let (child, port) = server()!
+  var log: List[String] = []
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => match r.body {
+    BodyNotRead => {
+      log = log + ["${r.method} ${r.scheme}://${r.host}:${int.to_string(r.port)}${r.path}"]
+      ReadBody(1024)
+    },
+    BodyRead(body) => {
+      log = log + ["body ${bytes.to_string_lossy(body)}"]
+      let kept = r.headers |> list.filter((h) => h.0 != "content-length")
+      Forward(wasmhost.GuestForward {
+        addresses: ["127.0.0.1"],
+        headers: kept + [("x-secret", "REAL-SECRET")],
+        keep: true,
+        replace: [(bytes.from_string("REAL-SECRET"), bytes.from_string("[secret]"))],
+      })
+    },
+    BodyTooLarge => Refuse,
+  }
+  let sent: effect (wasmhost.GuestRequest, wasmhost.GuestSent) -> Unit = (r, s) => match s {
+    Received(got) => { log = log + ["sent ${int.to_string(got.status)} from ${got.address}: ${said(got.body ?? bytes.new())}"] },
+    NotSent(why) => { log = log + ["not sent: ${why}"] },
+  }
+  let policy = { ...CLOSED, request: request, sent: sent }
+  let run = wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://server.test:${int.to_string(port)}/echo"], capture: 4096 }, policy)!
+  let _ = process.stop(child, 100)
+  assert_eq(ended(run), "exited 0")
+  // The guest never sees the secret: the response's header and body carry
+  // what replaced it.
+  assert_eq(said(run.stdout), "200 [secret] echo payload secret=[secret] guest=1")
+  assert_eq(log, [
+    "POST http://server.test:${int.to_string(port)}/echo",
+    "body payload",
+    "sent 200 from 127.0.0.1: echo payload secret=[secret] guest=1",
+  ])
+}
+
+test "a request the policy answers is answered, and one it refuses, fails or does not find is not sent" {
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => match r.host {
+    "answer.test" => Answer(wasmhost.GuestResponse { status: 203, headers: [("x-echo", "policy")], body: bytes.from_string("from the policy") }),
+    "missing.test" => NameNotFound,
+    "failing.test" => Fail("the policy says no"),
+    _ => Refuse,
+  }
+  let policy = { ...CLOSED, request: request }
+  let answered = wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://answer.test/"], capture: 4096 }, policy)!
+  assert_eq(ended(answered), "exited 0")
+  assert_eq(said(answered.stdout), "203 policy from the policy")
+  for host in ["elsewhere.test", "missing.test", "failing.test"] {
+    let refused = wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://${host}/"], capture: 4096 }, policy)!
+    assert_eq(ended(refused), "exited 1")
+    assert_eq(said(refused.stdout), "")
+  }
+}
+
+test "a policy function that fails refuses" {
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    let reason = fs.read_text("spec/guests/no-such-policy-file.txt")!
+    Fail(reason)
+  }
+  let run = wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://answer.test/"], capture: 4096 }, { ...CLOSED, request: request })!
+  assert_eq(ended(run), "exited 1")
+}
+
+test "each socket use is asked, the bind before a connect included, and a refused one fails" {
+  let (child, port) = server()!
+  var asked: List[String] = []
+  let socket: effect (String, String, Int) -> wasmhost.GuestSocket = (used, address, p) => {
+    asked = asked + ["${used} ${address}:${int.to_string(p)}"]
+    if address == "127.0.0.1" or address == "0.0.0.0" then Allow else Deny
+  }
+  let policy = { ...CLOSED, sockets: true, socket: socket }
+  let allowed = wasmhost.run_with(guest("dial")!, wasmhost.GuestCommand { args: ["dial", "127.0.0.1", int.to_string(port)], capture: 4096 }, policy)!
+  let _ = process.stop(child, 100)
+  assert_eq(ended(allowed), "exited 0")
+  assert_eq(said(allowed.stdout), "connected")
+  assert(list.contains(asked, "TcpBind 0.0.0.0:0"))
+  assert(list.contains(asked, "TcpConnect 127.0.0.1:${int.to_string(port)}"))
+  asked = []
+  let refused = wasmhost.run_with(guest("dial")!, wasmhost.GuestCommand { args: ["dial", "10.0.0.1", "80"], capture: 4096 }, policy)!
+  assert_eq(ended(refused), "exited 1")
+  assert(list.contains(asked, "TcpConnect 10.0.0.1:80"))
+  // With sockets off, nothing is asked and nothing is opened.
+  asked = []
+  let closed = wasmhost.run_with(guest("dial")!, wasmhost.GuestCommand { args: ["dial", "127.0.0.1", int.to_string(port)], capture: 4096 }, { ...policy, sockets: false })!
+  assert_eq(ended(closed), "exited 1")
+  assert_eq(asked, [])
+}
+
+test "a name is asked of the policy, and the guest is told only the addresses it gives" {
+  var asked: List[String] = []
+  let lookup: effect (String) -> List[String]? = (name) => {
+    asked = asked + [name]
+    // The policy left out the addresses it refuses.
+    if name == "two.test" then some(["127.0.0.1", "::1"]) else none
+  }
+  let policy = { ...CLOSED, lookups: true, lookup: lookup }
+  let found = wasmhost.run_with(guest("look")!, wasmhost.GuestCommand { args: ["look", "two.test"], capture: 4096 }, policy)!
+  assert_eq(ended(found), "exited 0")
+  assert_eq(said(found.stdout), "127.0.0.1 ::1")
+  let refused = wasmhost.run_with(guest("look")!, wasmhost.GuestCommand { args: ["look", "other.test"], capture: 4096 }, policy)!
+  assert_eq(ended(refused), "exited 1")
+  assert_eq(asked, ["two.test", "other.test"])
+  // With lookups off, nothing is asked.
+  asked = []
+  let closed = wasmhost.run_with(guest("look")!, wasmhost.GuestCommand { args: ["look", "two.test"], capture: 4096 }, { ...policy, lookups: false })!
+  assert_eq(ended(closed), "exited 1")
+  assert_eq(asked, [])
+}
+
+test "a name the policy resolves is dialled at the address it gave" {
+  let (child, port) = server()!
+  let lookup: effect (String) -> List[String]? = (name) => if name == "server.test" then some(["127.0.0.1"]) else none
+  let socket: effect (String, String, Int) -> wasmhost.GuestSocket = (used, address, p) => if address == "127.0.0.1" or address == "0.0.0.0" then Allow else Deny
+  let policy = { ...CLOSED, sockets: true, lookups: true, socket: socket, lookup: lookup }
+  let run = wasmhost.run_with(guest("dial")!, wasmhost.GuestCommand { args: ["dial", "server.test", int.to_string(port)], capture: 4096 }, policy)!
+  let _ = process.stop(child, 100)
+  assert_eq(ended(run), "exited 0")
+  assert_eq(said(run.stdout), "connected")
+}
+
+test "run gives a component that imports wasi:http no network: its request is refused" {
+  let run = wasmhost.run(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://answer.test/"], capture: 4096 })!
+  assert_eq(ended(run), "exited 1")
+  assert_eq(said(run.stdout), "")
+}
+
+test "run_with keeps run's limits and its refusal of a command that is not valid" {
+  assert(result.is_err(wasmhost.run_with(bytes.from_string("not wasm"), wasmhost.GuestCommand {}, CLOSED)))
+  assert(result.is_err(wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { fuel: -1 }, CLOSED)))
+  // A guest that waits on its policy is still held to its deadline.
+  let slow: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    let _ = process.exec("sleep", ["1"])
+    Refuse
+  }
+  let run = wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://answer.test/"], capture: 4096, timeout_ms: 300 }, { ...CLOSED, request: slow })!
+  assert_eq(ended(run), "past its deadline")
+}

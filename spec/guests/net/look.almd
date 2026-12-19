@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Looks up its argument, a name, and prints the addresses it is told.
+import env
+import net
+
+effect fn main() -> Unit = {
+  let found = net.lookup_host(list.get(env.args(), 0) ?? "")!
+  println(list.join(found |> list.map((ip) => net.ip_to_string(ip)), " "))
+}

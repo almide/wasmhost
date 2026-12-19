@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The guests spec/network_test.almd runs: Almide programs built to WASI 0.3
+# components (`almide build --target wasm`), which CI builds before the
+# tests and nothing commits. What a guest reaches is its host's to decide,
+# so each is granted the network whole here.
+[package]
+name = "guests"
+version = "0.1.0"
+
+[permissions]
+allow = ["Net.fetch", "IO.stdout", "Env.read"]
+net = ["*"]
+env = ["*"]

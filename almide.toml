@@ -8,23 +8,47 @@ name = "wasmhost"
 version = "0.1.0"
 
 # The wasmtime the archived stdlib module was written against (51.0.1, the
-# same features), and the WASI it links a guest to. v0.1 gives a guest no
-# network, so wasmtime-wasi-http and the crates of outgoing requests and of a
-# served component (hyper, http, rustls, tokio-rustls, webpki-roots,
-# libcrux-ml-kem) are not taken; sha2 and rustix kept compiled code on disk,
-# which v0.1 does not do.
+# same features), the WASI it links a guest to, and wasi:http. The rest are
+# what a guest's network and its kept code need: tokio's sockets and
+# channels; hyper's client over tokio-rustls, with rustls and webpki-roots as
+# Almide's `http` names them and libcrux-ml-kem for the ML-KEM-768 of the
+# same TLS offer (native/wasmhost_engine/tls_offer.rs), for a request the
+# program sends on; sha2 for the name compiled code is kept under, and
+# rustix for the user a kept file must belong to. wasmtime-wasi-http is
+# taken without `default-send-request`: a guest's request leaves only as the
+# program says, to the addresses it gives.
 [native-deps]
 wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "runtime", "component-model", "component-model-async", "threads", "std"] }
 wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p1", "p2", "p3"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p2", "p3", "component-model-async"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "macros", "sync"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+webpki-roots = "0.26"
+sha2 = "0.10"
+rustix = { version = "1.1", features = ["process"] }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 
 # What the package's code reaches: the directories a Preopen judges (FS.read,
 # FS.write; which ones is the program's to say, since the package computes
 # none), this program's stdout, flushed before a guest that shares it writes
-# (IO.stdout), and its own native code ("."). A program that depends on
-# wasmhost grants these under its own [permissions] and
-# [permissions.of.wasmhost], with the directories it means.
+# (IO.stdout), a guest's run (Wasm), the requests a run_with policy forwards
+# (Net.fetch, to addresses the policy gives, so no place is named here), and
+# its own native code ("."). A program that depends on wasmhost grants these
+# under its own [permissions] and [permissions.of.wasmhost], with the
+# directories it means.
 [permissions]
-allow = ["FS.read", "FS.write", "IO.stdout"]
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
 native = ["."]
 fs = { read = ["*"], write = ["*"] }
+net = []
+
+# The tests also start the echo server spec/network_test.almd sends to
+# (spec/guests/server.py), a process that waits for a policy (sleep), and one
+# that opens a kept file to others (chmod).
+[permissions.test]
+allow = ["Proc", "Fan"]
+proc = ["python3", "sleep", "chmod"]

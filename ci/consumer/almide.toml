@@ -7,13 +7,17 @@ version = "0.0.0"
 wasmhost = { path = "../.." }
 
 [permissions]
-allow = ["FS.read", "IO.stdout"]
-fs = { read = ["guest.wasm", "data"] }
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
+fs = { read = ["guest.wasm", "data"], write = ["cache"] }
+net = []
 native = ["wasmhost"]
 
-# What wasmhost may reach on this program's behalf: the directories it is to
-# hand a guest, and this program's stdout (flushed before a guest that shares
-# it writes).
+# What wasmhost may reach on this program's behalf: a guest's run, the
+# directories it is to hand a guest (data, read; cache, where compiled code
+# is kept, read and written), the requests a policy forwards (to the
+# addresses the policy gives, so no place is named), and this program's
+# stdout (flushed before a guest that shares it writes).
 [permissions.of.wasmhost]
-allow = ["FS.read", "IO.stdout"]
-fs = { read = ["data"] }
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
+fs = { read = ["data", "cache"], write = ["cache"] }
+net = []

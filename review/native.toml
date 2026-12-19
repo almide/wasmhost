@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The review record of wasmhost's native code (ADR-0046 D3): the hash of
+# native/** and of almide-native.lock, the declaration of each native fn
+# (src/mod.almd), each direct crate with its version, checksum and
+# features, and the one `unsafe` site with why it holds. Every build checks
+# it against the package (E127, E128); a native fn's declaration takes
+# effect only while it matches.
+#
+# The floors, as reviewed for this version:
+# - no_malice: native/** is the archived standard-library engine
+#   (almide/almide 678184cf97, reviewed there) without the served
+#   component, with the program's answers taken by `step` instead of called
+#   back, and the TLS offer copied verbatim; the crates are the ones that
+#   engine was built with. Its one `unsafe` is the code loader, with the
+#   owner's ruling of 2026-12-10 (runtime-unsafe-allowlist.toml).
+# - contained: run, prepare and invoke reach only what Wasm covers: a guest
+#   reaches what its command opens to it (its arguments, its environment,
+#   its stdin, this process's stdout and stderr, the directories of its
+#   Preopens, and the directory of compiled_dir, a Preopen too, which the
+#   engine reads and writes kept code in). start_with and step add the
+#   program's network: the sockets and names its policy allows the guest
+#   (Wasm), and the requests its policy forwards, which the engine sends to
+#   the addresses the policy gives (Net.fetch). Nothing else is reached.
+#
+# The record is not signed yet: `--profile critical` admits it only once a
+# key its [trust] accepts has signed it (scripts/sign-review-record.py in
+# almide/almide).
+unit = "native"
+native_tree = "h1:RZwVNcugL8Q6CXES/OlY+h41DjXC5JMGM68pAvSO8oM="
+native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_run"
+decl = "sha256:95295e9aa15dba59bf38675a9430443bbf33e63ffb87a1078548c5edf726297f"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_start_with"
+decl = "sha256:972cc2c0a339809052d90aadf006d14ac70b10afffe169fa8d59b756d21fd004"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_step"
+decl = "sha256:b362250bf64ddb732205f29bb1043b31442bc2be8f40df1c5386f655102fbef9"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_prepare"
+decl = "sha256:bf0a883ed6c420ad39b0ecb4d0b39c6b7676f12a8c032e2eec1a2dc1a58dd677"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_invoke"
+decl = "sha256:595d994f8eacd59a45ce986e874bb40389704334a10bbc1e985a3c8cfbba8915"
+
+[[crate]]
+name = "http"
+version = "1.6.0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+features = []
+default_features = true
+
+[[crate]]
+name = "http-body-util"
+version = "0.1.5"
+checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
+features = []
+default_features = true
+
+[[crate]]
+name = "hyper"
+version = "1.13.1"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
+features = ["client", "http1"]
+default_features = true
+
+[[crate]]
+name = "libcrux-ml-kem"
+version = "0.0.12"
+checksum = "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3"
+features = ["mlkem768"]
+default_features = false
+
+[[crate]]
+name = "rustix"
+version = "1.1.6"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+features = ["process"]
+default_features = true
+
+[[crate]]
+name = "rustls"
+version = "0.23.49"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+features = ["logging", "ring", "std", "tls12"]
+default_features = false
+
+[[crate]]
+name = "sha2"
+version = "0.10.9"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+features = []
+default_features = true
+
+[[crate]]
+name = "tokio"
+version = "1.54.2"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+features = ["macros", "net", "rt-multi-thread", "sync", "time"]
+default_features = true
+
+[[crate]]
+name = "tokio-rustls"
+version = "0.26.6"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+features = ["ring", "tls12"]
+default_features = false
+
+[[crate]]
+name = "wasmtime"
+version = "51.0.1"
+checksum = "4fe4d7f7bae504c067d5eaf3c990f706f416d9aba0c86fbd17f69aa1625514c9"
+features = ["addr2line", "anyhow", "async", "backtrace", "component-model", "component-model-async", "cranelift", "demangle", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "pooling-allocator", "runtime", "std", "threads"]
+default_features = false
+
+[[crate]]
+name = "wasmtime-wasi"
+version = "51.0.1"
+checksum = "a5099e3b95d50c5c7998da4ca0c9c25402dd865e45386690a9a40add3f575011"
+features = ["p1", "p2", "p3"]
+default_features = false
+
+[[crate]]
+name = "wasmtime-wasi-http"
+version = "51.0.1"
+checksum = "b954664125b88aa1f5f118ad785c22311d17377e1377a50ec628f8bff68bdf2c"
+features = ["component-model-async", "p2", "p3"]
+default_features = false
+
+[[crate]]
+name = "webpki-roots"
+version = "0.26.11"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+features = []
+default_features = true
+
+[[unsafe]]
+file = "native/wasmhost_engine/kept_load.rs"
+line = 29
+kind = "unsafe"
+why = "Loads the code wasmtime compiled a guest to, kept by an earlier program (Component / Module::deserialize_file, which have no safe form: the file is native code). Reached only with a Checked file, which kept.rs makes of one that is this user's own, in a directory of this user's own, neither writable by anyone else nor a link, its content unchanged since it was written (the sum after it), and never written in place, only replaced by a rename. The line and this ruling are the stdlib's wasmhost_code_sys.rs (#5198; owner ruling 2026-12-10), carried over in runtime-unsafe-allowlist.toml."
+
+[floors]
+no_malice = true
+contained = true
