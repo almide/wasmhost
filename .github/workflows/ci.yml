@@ -7,11 +7,11 @@ on:
 permissions:
   contents: read
 env:
-  ALMIDE_VERSION: v0.72.0-rc2
+  ALMIDE_VERSION: v0.72.0-rc3
   ALMIDE_ARCHIVE: almide-linux-x86_64.tar.gz
   # The archive's SHA-256 as the release published it; the release's own
   # checksum file is checked too.
-  ALMIDE_SHA256: fc44cba21a1db7b886f01137957b2e710818266197b6c990e9331ed73de45a1a
+  ALMIDE_SHA256: a418dc5951ce040448f458b2fb78db567b15f47bfd402ef4e01922022811650d
   # Refuse what [permissions] does not grant now, as the next release does.
   ALMIDE_ENFORCE_PERMISSIONS: "1"
 jobs:
@@ -48,6 +48,14 @@ jobs:
       - run: almide --version && rustc --version
       - name: Check
         run: almide check --locked src/mod.almd
+      # The guests spec/network_test.almd runs: Almide programs built to
+      # WASI 0.3 components. Nothing commits them.
+      - name: Build the network guests
+        working-directory: spec/guests/net
+        run: |
+          for guest in fetch dial look; do
+            almide build --target wasm "$guest.almd" -o "$guest.wasm"
+          done
       - name: Test
         run: almide test --locked spec/
       - name: A program cannot make a Preopen or a Guest itself

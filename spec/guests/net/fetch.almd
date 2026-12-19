@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Sends its argument, a URL, a POST with the body "payload" and an x-guest
+// header, and prints the status, an x-echo header and the body it got back.
+import env
+import http
+
+effect fn main() -> Unit = {
+  let target = list.get(env.args(), 0) ?? ""
+  let resp = http.send(http.new_request("POST", target, "payload", [("x-guest", "1")]))!
+  let echoed = http.header(resp, "x-echo") ?? "-"
+  println("${http.status(resp)} ${echoed} ${http.body(resp)}")
+}

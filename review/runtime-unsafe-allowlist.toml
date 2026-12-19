@@ -3,10 +3,10 @@
 # Provenance, copied verbatim (below the line) from almide/almide
 # docs/wasmhost-package/runtime-unsafe-allowlist.toml on its develop branch. Nothing in this
 # repository reads it.
-# wasmhost 0.1 does not keep compiled code on disk, so it carries neither the
-# code loader in wasmhost_code_sys.rs nor any other unsafe code of its own.
-# The row and the owner's ruling of 2026-12-10 are kept for the version
-# that brings the loader back.
+# wasmhost keeps compiled code on disk again (compiled_dir), with the code
+# loader of wasmhost_code_sys.rs as native/wasmhost_engine/kept_load.rs, its
+# one unsafe line. Its [[unsafe]] row in review/native.toml, which every
+# build checks, stands on the row and the owner's ruling of 2026-12-10 below.
 # --------------------------------------------------------------------------
 # The runtime `unsafe` rows of wasmhost, which left the standard library on
 # 2026-12-12 and returns as an ordinary package. Copied verbatim from

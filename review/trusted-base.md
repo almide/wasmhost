@@ -2,10 +2,11 @@
 <!--
 Provenance, copied verbatim (below this comment) from almide/almide
 docs/wasmhost-package/trusted-base.md on its develop branch. Nothing in this
-repository reads it. wasmhost 0.1 does not keep compiled code on disk, so it
-carries neither the code loader in wasmhost_code_sys.rs nor any other unsafe
-code of its own; the ruling is kept for the version that brings the loader
-back.
+repository reads it. wasmhost keeps compiled code on disk again (compiled_dir),
+so it carries the code loader of wasmhost_code_sys.rs once more, as
+native/wasmhost_engine/kept_load.rs: its one unsafe line, whose row (with
+why it holds) is in review/native.toml, which every build checks. The
+ruling below is the one that row stands on.
 -->
 
 # The trusted base wasmhost and linux added

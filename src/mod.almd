@@ -7,18 +7,21 @@
 // are one record, `GuestCommand`, and each field opens one thing: a field left
 // at its default opens nothing. A guest given only its bytes runs with no
 // arguments, no environment, no stdin, no directory, no network and no limit.
-// This version gives a guest no network at all: no socket, no name lookup,
-// no wasi:http (a component that imports it does not start).
+// `run_with` hands the guest a network whose every use a `GuestPolicy`
+// decides: its socket uses, its name lookups and its outgoing wasi:http
+// requests, each a question this module takes from the run and answers with
+// the policy's functions, on the thread that started the run.
 //
 // Everything that decides is here: what each field means, whether the
-// settings are valid, the digest a compiled guest is found again by, and what
-// an ending is. native/wasmhost_engine.rs only makes the wasmtime calls.
+// settings are valid, the digest a compiled guest is found again by, what an
+// ending is, and how each of a guest's questions reads and is answered.
+// native/wasmhost_engine.rs only makes the wasmtime calls.
 import fs
 import hash
 import hex
 import io
 
-/// A guest's settings. Each field opens one thing and its default opens nothing: no arguments (args[0] is the guest's own name), no environment, a closed stdin, no directory (dirs takes preopen_read / preopen_write values), no limit. capture 0 gives the guest this process's stdout and stderr; above 0 each is kept, up to that many bytes, and returned. memory_bytes, fuel and timeout_ms 0 mean no ceiling.
+/// A guest's settings. Each field opens one thing and its default opens nothing: no arguments (args[0] is the guest's own name), no environment, a closed stdin, no directory (dirs takes preopen_read / preopen_write values), no limit. capture 0 gives the guest this process's stdout and stderr; above 0 each is kept, up to that many bytes, and returned. memory_bytes, fuel and timeout_ms 0 mean no ceiling. compiled_dir keeps the guest's compiled code in a directory of this machine (its guest path is not used), so the next program that runs the guest loads it instead of compiling it: from preopen_write, loaded and kept; from preopen_read, only loaded. Code is loaded only from a directory and a file that are this user's and nobody else's to write.
 type GuestCommand = {
   args: List[String] = [],
   env: List[(String, String)] = [],
@@ -29,6 +32,7 @@ type GuestCommand = {
   memory_bytes: Int = 0,
   fuel: Int = 0,
   timeout_ms: Int = 0,
+  compiled_dir: Preopen? = none,
 }
 
 /// How a guest's run ended: its own exit code, its deadline, its fuel used up, or a trap and what it says.
@@ -156,6 +160,18 @@ local fn dir_guests(dirs: List[Preopen]) -> List[String] = dirs |> list.map((d) 
 
 local fn dir_readonly(dirs: List[Preopen]) -> List[Bool] = dirs |> list.map((d) => preopen_readonly(d))
 
+// The directory compiled code is kept in, as the engine takes it: empty for
+// none, and only loaded from when the preopen is read-only.
+local fn compiled_host(dir: Preopen?) -> String = match dir {
+  some(d) => preopen_host(d),
+  none => "",
+}
+
+local fn compiled_readonly(dir: Preopen?) -> Bool = match dir {
+  some(d) => preopen_readonly(d),
+  none => false,
+}
+
 // How the engine gives the guest its stdin: 0 closed, 1 this process's, 2 the
 // bytes given.
 local fn stdin_mode(c: GuestCommand) -> Int =
@@ -163,7 +179,7 @@ local fn stdin_mode(c: GuestCommand) -> Int =
   else if c.inherit_stdin then 1
   else 0
 
-/// Runs the guest wasm to its end under c. Any ending is ok, a trap included; err when the run cannot start: bytes that are not a guest, a guest that is not a WASI command, settings that are not valid, a directory that cannot be opened.
+/// Runs the guest wasm to its end under c, with no network: a socket, a name lookup and an outgoing wasi:http request are each refused. Any ending is ok, a trap included; err when the run cannot start: bytes that are not a guest, a guest that is not a WASI command, settings that are not valid, a directory that cannot be opened.
 effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
   check_guest("wasmhost.run", wasm)!
   check_command("wasmhost.run", c)!
@@ -184,8 +200,182 @@ effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
     c.memory_bytes,
     c.fuel,
     c.timeout_ms,
+    compiled_host(c.compiled_dir),
+    compiled_readonly(c.compiled_dir),
   )
   finished("wasmhost.run", f)
+}
+
+// ── A guest's network, decided by the program ──
+
+/// A guest's outgoing HTTP request: what it asked for, and its body when the policy asked to read it.
+type GuestRequest = { method: String, scheme: String, host: String, port: Int, path: String, query: String, headers: List[(String, String)], body: GuestBody }
+
+/// A request's body as the policy has seen it: not read yet, read whole, or larger than the policy's limit.
+type GuestBody = | BodyNotRead | BodyRead(Bytes) | BodyTooLarge
+
+/// A response the policy gives the guest itself.
+type GuestResponse = { status: Int, headers: List[(String, String)], body: Bytes }
+
+/// A request sent on: to these addresses in order (never to the name in its URL, which is used for TLS only), with these headers in place of the guest's. keep reads the response whole and gives it to sent before the guest sees it; otherwise it streams to the guest. replace puts something else in place of each value (value, replacement) in all the response carries, its headers and its body, however the body is cut as it arrives, before sent or the guest sees it: for a value the program put in the request and the guest must not have. The response is then asked for unencoded, and one whose body is encoded all the same fails.
+type GuestForward = { addresses: List[String], headers: List[(String, String)], keep: Bool = false, replace: List[(Bytes, Bytes)] = [] }
+
+/// What a policy decides about one outgoing request: refuse it, fail it as a name that does not resolve or with a message, ask again with the body read whole up to a limit, send it on, or answer it.
+type GuestReply =
+  | Refuse
+  | NameNotFound
+  | Fail(String)
+  | ReadBody(Int)
+  | Forward(GuestForward)
+  | Answer(GuestResponse)
+
+/// A response that arrived for a request sent on: the address it came from, and its body when the forward kept it.
+type GuestReceived = { address: String, status: Int, headers: List[(String, String)], body: Bytes? }
+
+/// What became of a request sent on: its response arrived, or it was not sent and why.
+type GuestSent = | Received(GuestReceived) | NotSent(String)
+
+/// What a policy decides about one socket use: deny it, allow it, or make a bind ("TcpBind", "UdpBind") at this address and port instead. The guest is told the address it asked for, and nothing is opened there. BindAt for any other use denies it.
+type GuestSocket = | Deny | Allow | BindAt(String, Int)
+
+/// A guest's network, decided by Almide functions. sockets opens TCP and UDP, each use asked of socket (its wasmtime name such as "TcpConnect", the address, the port), the bind wasmtime makes itself before a connect ("TcpBind" at the unspecified address, port 0) included, and a bind the guest asks for may be made somewhere else; lookups opens name lookup, each name asked of lookup (none refuses it, some gives the addresses the guest is told, which are all it is told); every outgoing wasi:http request is asked of request, and sent is told what became of one sent on. A function that fails refuses.
+type GuestPolicy = { sockets: Bool, lookups: Bool, socket: effect (String, String, Int) -> GuestSocket, lookup: effect (String) -> List[String]?, request: effect (GuestRequest) -> GuestReply, sent: effect (GuestRequest, GuestSent) -> Unit }
+
+/// Runs the guest wasm as run does, with the network policy decides. Each question the guest's network asks is answered by policy's functions on this thread, one at a time, while the guest waits for it. The engine sends a request the policy forwards, so a program that uses this holds Net.fetch as well as Wasm.
+effect fn run_with(wasm: Bytes, c: GuestCommand, policy: GuestPolicy) -> Result[GuestRun, String] = {
+  check_guest("wasmhost.run_with", wasm)!
+  check_command("wasmhost.run_with", c)!
+  if c.capture == 0 then io.print("") else ()
+  let started = __engine_start_with(
+    wasm,
+    hash.sha256_hex(wasm),
+    c.args,
+    names(c.env),
+    values(c.env),
+    stdin_mode(c),
+    c.stdin ?? bytes.new(),
+    c.capture,
+    dir_hosts(c.dirs),
+    dir_guests(c.dirs),
+    dir_readonly(c.dirs),
+    c.memory_bytes,
+    c.fuel,
+    c.timeout_ms,
+    compiled_host(c.compiled_dir),
+    compiled_readonly(c.compiled_dir),
+    policy.sockets,
+    policy.lookups,
+  )
+  let (kind, handle, text, _, _) = frame_of(started)
+  guard kind == 8 else err("wasmhost.run_with: ${text}")
+  // Each step answers the question before it (none for the first) and
+  // brings the next one, or the end.
+  var f = __engine_step(handle, bytes.new())
+  var said = frame_of(f)
+  while said.0 == 9 {
+    let answer = answer_to(policy, said.3)!
+    f = __engine_step(handle, answer)
+    said = frame_of(f)
+  }
+  finished("wasmhost.run_with", f)
+}
+
+// The answer to one question, both as the engine's frame.rs writes them:
+// the question's kind (0 socket, 1 lookup, 2 request, 3 sent), then what
+// the policy's function is given. A function that fails refuses.
+local effect fn answer_to(policy: GuestPolicy, q: Bytes) -> Bytes = {
+  let (kind, p0) = int_at(q, 0)
+  if kind == 0 then {
+    let (used, p1) = text_at(q, p0)
+    let (address, p2) = text_at(q, p1)
+    let (port, _) = int_at(q, p2)
+    let (decided, at, at_port) = match policy.socket(used, address, port) {
+      ok(reply) => use_of(reply),
+      err(_) => (0, "", 0),
+    }
+    int_cell(decided) + cell_of(bytes.from_string(at)) + int_cell(at_port)
+  } else if kind == 1 then {
+    let (name, _) = text_at(q, p0)
+    match policy.lookup(name) {
+      ok(some(addresses)) => int_cell(1) + text_cells(addresses),
+      _ => int_cell(0),
+    }
+  } else if kind == 2 then {
+    let (asked, _) = asked_at(q, p0)
+    let reply = match policy.request(asked) {
+      ok(r) => r,
+      err(_) => Refuse,
+    }
+    reply_cells(reply)
+  } else if kind == 3 then {
+    let (asked, p1) = asked_at(q, p0)
+    let (received, p2) = int_at(q, p1)
+    let (text, p3) = text_at(q, p2)
+    let (status, p4) = int_at(q, p3)
+    let (names, p5) = texts_at(q, p4)
+    let (values, p6) = texts_at(q, p5)
+    let (kept, p7) = int_at(q, p6)
+    let (body, _) = cell_at(q, p7)
+    let outcome = if received != 0 then Received(GuestReceived {
+      address: text,
+      status: status,
+      headers: list.zip(names, values),
+      body: if kept != 0 then some(body) else none,
+    }) else NotSent(text)
+    let _ = policy.sent(asked, outcome)
+    bytes.new()
+  } else bytes.new()
+}
+
+local fn use_of(reply: GuestSocket) -> (Int, String, Int) = match reply {
+  Deny => (0, "", 0),
+  Allow => (1, "", 0),
+  BindAt(address, port) => (2, address, port),
+}
+
+// A reply as the engine reads it: its kind (0 refuse, 1 name not found,
+// 2 fail, 3 read the body, 4 forward, 5 answer), a number (the body limit,
+// or the answer's status), a message, the addresses, the header names and
+// values, keep, the answer's body, and what a forward replaces (one cell of
+// cells: each value, then what replaces it).
+local fn reply_cells(reply: GuestReply) -> Bytes = {
+  let (k, number, message, addresses, headers, keep, body, replace) = match reply {
+    Refuse => (0, 0, "", [], [], false, bytes.new(), []),
+    NameNotFound => (1, 0, "", [], [], false, bytes.new(), []),
+    Fail(message) => (2, 0, message, [], [], false, bytes.new(), []),
+    ReadBody(limit) => (3, limit, "", [], [], false, bytes.new(), []),
+    Forward(f) => (4, 0, "", f.addresses, f.headers, f.keep, bytes.new(), f.replace),
+    Answer(r) => (5, r.status, "", [], r.headers, false, r.body, []),
+  }
+  int_cell(k) + int_cell(number) + cell_of(bytes.from_string(message)) + text_cells(addresses) + text_cells(names(headers)) + text_cells(values(headers)) + int_cell(if keep then 1 else 0) + cell_of(body) + cell_of(replace_cells(replace))
+}
+
+local fn replace_cells(pairs: List[(Bytes, Bytes)]) -> Bytes = list.fold(
+  pairs,
+  bytes.new(),
+  (acc, p) => acc + cell_of(p.0) + cell_of(p.1),
+)
+
+// An outgoing request as frame.rs writes it: method, scheme, host, port,
+// path, query, header names, header values, the body's state (0 not read,
+// 1 read, 2 too large) and the body.
+local fn asked_at(f: Bytes, pos: Int) -> (GuestRequest, Int) = {
+  let (method, p1) = text_at(f, pos)
+  let (scheme, p2) = text_at(f, p1)
+  let (host, p3) = text_at(f, p2)
+  let (port, p4) = int_at(f, p3)
+  let (path, p5) = text_at(f, p4)
+  let (query, p6) = text_at(f, p5)
+  let (names, p7) = texts_at(f, p6)
+  let (values, p8) = texts_at(f, p7)
+  let (state, p9) = int_at(f, p8)
+  let (body, p10) = cell_at(f, p9)
+  let seen: GuestBody = match state {
+    1 => BodyRead(body),
+    2 => BodyTooLarge,
+    _ => BodyNotRead,
+  }
+  (GuestRequest { method: method, scheme: scheme, host: host, port: port, path: path, query: query, headers: list.zip(names, values), body: seen }, p10)
 }
 
 // ── A guest prepared once and invoked many times ──
@@ -221,6 +411,8 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
     c.memory_bytes,
     c.fuel,
     c.timeout_ms,
+    compiled_host(c.compiled_dir),
+    compiled_readonly(c.compiled_dir),
     slots,
   )
   let (kind, number, text, _, _) = frame_of(f)
@@ -250,7 +442,8 @@ local fn guest_handle(g: Guest) -> Int = match g {
 // ── What the engine answers ──
 // One frame of cells, each an i64 LE length and that many bytes: the kind and
 // a number as eight-byte i64 LE cells, then a text, stdout and stderr. The
-// kinds are listed in native/wasmhost_engine.rs.
+// kinds are listed in native/wasmhost_engine.rs. A question (kind 9) and its
+// answer are cells of the same kind.
 
 local fn cell_at(f: Bytes, pos: Int) -> (Bytes, Int) = {
   let n = bytes.get_i64_le(f, pos) ?? 0
@@ -258,6 +451,47 @@ local fn cell_at(f: Bytes, pos: Int) -> (Bytes, Int) = {
 }
 
 local fn number_of(cell: Bytes) -> Int = bytes.get_i64_le(cell, 0) ?? 0
+
+local fn int_at(f: Bytes, pos: Int) -> (Int, Int) = {
+  let (cell, next) = cell_at(f, pos)
+  (number_of(cell), next)
+}
+
+local fn text_at(f: Bytes, pos: Int) -> (String, Int) = {
+  let (cell, next) = cell_at(f, pos)
+  (bytes.to_string(cell) ?? "", next)
+}
+
+// A list of texts: its length, then each text.
+local fn texts_at(f: Bytes, pos: Int) -> (List[String], Int) = {
+  let (n, first) = int_at(f, pos)
+  var at = first
+  var out: List[String] = []
+  for _ in 0..<n {
+    let (text, next) = text_at(f, at)
+    list.push(out, text)
+    at = next
+  }
+  (out, at)
+}
+
+local fn cell_of(b: Bytes) -> Bytes = {
+  var out = bytes.new()
+  bytes.append_i64_le(out, bytes.len(b))
+  out + b
+}
+
+local fn int_cell(n: Int) -> Bytes = {
+  var out = bytes.new()
+  bytes.append_i64_le(out, n)
+  cell_of(out)
+}
+
+local fn text_cells(texts: List[String]) -> Bytes = list.fold(
+  texts,
+  int_cell(list.len(texts)),
+  (acc, text) => acc + cell_of(bytes.from_string(text)),
+)
 
 local fn frame_of(f: Bytes) -> (Int, Int, String, Bytes, Bytes) = {
   let (kind, p1) = cell_at(f, 0)
@@ -284,12 +518,26 @@ local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
 }
 
 // ── The engine (native/wasmhost_engine.rs) ──
+// Running a guest is the Wasm capability: a guest reaches what its command
+// and its policy open to it. A run with a network also sends what its
+// policy forwards (Net.fetch).
 
+@category("Wasm")
 @extern(rust, "wasmhost_engine", "run")
-local fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int) -> Bytes = _
+local fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool) -> Bytes = _
 
+@category("Wasm", "Net.fetch")
+@extern(rust, "wasmhost_engine", "start_with")
+local fn __engine_start_with(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, sockets: Bool, lookups: Bool) -> Bytes = _
+
+@category("Wasm", "Net.fetch")
+@extern(rust, "wasmhost_engine", "step")
+local fn __engine_step(handle: Int, answer: Bytes) -> Bytes = _
+
+@category("Wasm")
 @extern(rust, "wasmhost_engine", "prepare")
-local fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, slots: Int) -> Bytes = _
+local fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, slots: Int) -> Bytes = _
 
+@category("Wasm")
 @extern(rust, "wasmhost_engine", "invoke")
 local fn __engine_invoke(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String]) -> Bytes = _
