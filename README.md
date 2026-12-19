@@ -74,7 +74,9 @@ type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool 
   from its instantiation to its end. Compiling and linking are before it and
   not counted, nor what the host does for the guest on other threads (a
   request `run_with` sends on, say). `run` and `invoke` run the guest on the
-  calling thread; `run_with` on a thread of its own, for this.
+  calling thread; `run_with` on a thread of its own, for this. `invoke_with`
+  runs it on the calling thread between the policy's answers, and counts
+  only that: the policy's own time is not the guest's.
 - `memory_peak_bytes`: the most linear memory the guest held at once, in
   bytes: what its memories were granted, summed, which is their peak, since a
   linear memory never shrinks. Tables, stacks and what the host holds are not
@@ -148,6 +150,21 @@ code (a component whose `run` returns its error exits 1), `PastDeadline`,
 `OutOfFuel`, or `Trapped(why)`. A guest waiting for its policy is still held
 to its deadline.
 
+## A prepared guest with a network
+
+`invoke_with(guest, call, policy)` runs a guest `prepare` compiled and linked,
+in a fresh instance from the pool, as `invoke` does, with the network a
+`GuestPolicy` decides, as `run_with` gives one. The guest runs on the calling
+thread, and stops at each question until the policy has answered it there:
+nothing crosses a thread, so a question costs what the policy does. Its slot
+is held until it ends, the time its policy takes included, and its deadline
+counts that time too.
+
+An http app runs in several instances and reads no local of `main` (E095), so
+a prepared guest it invokes is found by a name: `name_guest(guest, name)`
+names it, and `guest_named(name)` finds it on any thread. A name given again
+moves to the new guest.
+
 ## Compiled code kept on disk
 
 Compiling is most of a large guest's start. With `compiled_dir`, the code
@@ -213,6 +230,9 @@ type GuestInvoked = | Finished(GuestRun) | PoolFull
 
 effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, String]
 effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String]
+effect fn invoke_with(g: Guest, call: GuestCall, policy: GuestPolicy) -> Result[GuestInvoked, String]
+effect fn name_guest(g: Guest, name: String) -> Unit
+effect fn guest_named(name: String) -> Guest?
 ```
 
 `run` and `run_with` are `ok` for every ending, a trap included. They are
@@ -236,10 +256,10 @@ wasmhost brings native code (wasmtime, through `native/wasmhost_engine.rs`),
 so a program that depends on it grants it by name, and says what wasmhost may
 reach on its behalf: a guest's run (`Wasm`), the directories it is to hand a
 guest or keep compiled code in (`FS.read`, and `FS.write` for
-`preopen_write`, with their places), the requests a `run_with` policy
-forwards (`Net.fetch`; the policy gives the addresses, so no place is named),
-and the program's stdout, which wasmhost flushes before a guest that shares
-it writes (`IO.stdout`):
+`preopen_write`, with their places), the requests a policy forwards
+(`Net.fetch`; the policy gives the addresses, so no place is named), and the
+program's stdout, which wasmhost flushes before a guest that shares it writes
+(`IO.stdout`):
 
 ```toml
 [dependencies]
@@ -264,9 +284,9 @@ itself, which the compiler refuses (`ci/forge/`).
 
 Running a guest is the `Wasm` capability: a guest reaches what its command
 and its policy open to it, so a program that runs one holds that much.
-`run_with` also holds `Net.fetch`, since wasmhost sends what the policy
-forwards. wasmhost's native fns declare these (`@category`), and the
-declarations take effect through the review record of its native code,
+`run_with` and `invoke_with` also hold `Net.fetch`, since wasmhost sends
+what the policy forwards. wasmhost's native fns declare these (`@category`),
+and the declarations take effect through the review record of its native code,
 `review/native.toml` (ADR-0046 D3), which every build checks against the
 package: the hash of `native/**` and of `almide-native.lock`, each native
 fn's declaration, each direct crate, and the one `unsafe` line, the loader of
@@ -288,8 +308,11 @@ almide test --locked spec/
 `spec/guests/guests.py`), checks the kept code and what a run used, and runs
 `spec/guests/cwd/here.almd`, built as above, in a working directory. `spec/network_test.almd`
 runs the Almide programs in `spec/guests/net/`, built to WASI 0.3 components
-as above, under policies, against an HTTP server on 127.0.0.1
-(`spec/guests/server.py`, which needs `python3`).
+as above, under policies, with `run_with` and `invoke_with`, against an HTTP
+server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`).
+`spec/wasmhost_test.almd` also runs a prepared guest 500 times and prints
+what a run took: not a benchmark, a floor far below it that catches a path a
+hundred times slower than it should be.
 
 ## Layout
 
@@ -302,14 +325,14 @@ as above, under policies, against an HTTP server on 127.0.0.1
 | `review/` | `native.toml`, the review record; the rest is provenance from almide/almide's `docs/wasmhost-package/` |
 | `ci/` | a program granted as above, and one that tries to forge a `Preopen` and a `Guest` |
 
-The Almide side is 588 lines (`src/mod.almd`); the Rust side is 1,046
-(`native/wasmhost_engine.rs`) and 1,634 included from
-`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with five entry
-points (`run`, `start_with`, `step`, `prepare`, `invoke`) taking flat lists,
-numbers and bytes, and answering one byte frame that `src/mod.almd` reads.
-Nothing calls back into Almide: `run_with` takes each question with `step`
-and hands its answer to the next. The Rust holds one `unsafe` line,
-`kept_load.rs`.
+The Almide side is 642 lines (`src/mod.almd`); the Rust side is 1,183
+(`native/wasmhost_engine.rs`) and 1,694 included from
+`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with eight entry
+points (`run`, `start_with`, `step`, `prepare`, `invoke`, `invoke_with`,
+`name`, `named`) taking flat lists, numbers and bytes, and answering one byte
+frame that `src/mod.almd` reads. Nothing calls back into Almide: `run_with`
+and `invoke_with` take each question with `step` and hand its answer to the
+next. The Rust holds one `unsafe` line, `kept_load.rs`.
 
 ## License
 

@@ -12,6 +12,16 @@ struct Usage {
     /// The thread's CPU time, in nanoseconds, when the guest was about to be
     /// instantiated; `u64::MAX` until then.
     cpu_at_start: AtomicU64,
+    /// Whether the guest is polled by `step` on the program's thread, which
+    /// answers its questions between steps: then only the steps are the
+    /// guest's time.
+    polled: bool,
+    /// For a polled guest: the CPU time of its steps that have ended, since
+    /// it started, in nanoseconds.
+    cpu_of_steps: AtomicU64,
+    /// For a polled guest: the thread's CPU time when this step began, or
+    /// when the guest started in it.
+    step_at: AtomicU64,
     /// The linear memory granted to the guest, in bytes.
     memory: AtomicUsize,
     /// Whether the ceiling refused a growth past it.
@@ -28,19 +38,62 @@ struct Used {
 
 impl Usage {
     fn new() -> Arc<Usage> {
-        Arc::new(Usage { cpu_at_start: AtomicU64::new(u64::MAX), memory: AtomicUsize::new(0), memory_refused: AtomicBool::new(false) })
+        Usage::of(false)
+    }
+
+    /// For a guest polled by `step`.
+    fn polled() -> Arc<Usage> {
+        Usage::of(true)
+    }
+
+    fn of(polled: bool) -> Arc<Usage> {
+        Arc::new(Usage {
+            cpu_at_start: AtomicU64::new(u64::MAX),
+            polled,
+            cpu_of_steps: AtomicU64::new(0),
+            step_at: AtomicU64::new(0),
+            memory: AtomicUsize::new(0),
+            memory_refused: AtomicBool::new(false),
+        })
+    }
+
+    fn started(&self) -> bool {
+        self.cpu_at_start.load(Ordering::Relaxed) != u64::MAX
     }
 
     /// Called on the thread that is about to instantiate and run the guest:
     /// compiling and linking are before it, and not counted.
     fn guest_starts(&self) {
-        self.cpu_at_start.store(thread_cpu_ns(), Ordering::Relaxed);
+        let now = thread_cpu_ns();
+        self.cpu_at_start.store(now, Ordering::Relaxed);
+        self.step_at.store(now, Ordering::Relaxed);
     }
 
-    /// The measures, read on the thread that ran the guest, once it ended.
+    /// A step of a polled guest begins on this thread.
+    fn step_begins(&self) {
+        if self.started() {
+            self.step_at.store(thread_cpu_ns(), Ordering::Relaxed);
+        }
+    }
+
+    /// The step ends: what it took is the guest's.
+    fn step_ends(&self) {
+        if self.started() {
+            let took = thread_cpu_ns().saturating_sub(self.step_at.load(Ordering::Relaxed));
+            self.cpu_of_steps.fetch_add(took, Ordering::Relaxed);
+        }
+    }
+
+    /// The measures, read on the thread that ran the guest, once it ended
+    /// (for a polled guest, in its last step).
     fn used(&self) -> Used {
-        let start = self.cpu_at_start.load(Ordering::Relaxed);
-        let cpu_ns = if start == u64::MAX { 0 } else { thread_cpu_ns().saturating_sub(start) };
+        let cpu_ns = if !self.started() {
+            0
+        } else if self.polled {
+            self.cpu_of_steps.load(Ordering::Relaxed) + thread_cpu_ns().saturating_sub(self.step_at.load(Ordering::Relaxed))
+        } else {
+            thread_cpu_ns().saturating_sub(self.cpu_at_start.load(Ordering::Relaxed))
+        };
         Used { cpu_us: cpu_ns / 1_000, memory_peak_bytes: self.memory.load(Ordering::Relaxed), memory_limit_hit: self.memory_refused.load(Ordering::Relaxed) }
     }
 }

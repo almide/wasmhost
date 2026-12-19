@@ -3,7 +3,8 @@
 // A program that depends on wasmhost, granted as the README says. CI checks
 // it, so the README's grant is one the toolchain takes. It runs a guest with
 // no network (run), then with the network its policy decides (run_with),
-// its compiled code kept in ./cache.
+// its compiled code kept in ./cache; and prepares it and invokes it with
+// that network (invoke_with).
 import fs
 import wasmhost
 
@@ -27,12 +28,20 @@ effect fn show(run: wasmhost.GuestRun) -> Unit = match run.ended {
   Trapped(why) => println("trapped: ${why}"),
 }
 
+let POLICY = wasmhost.GuestPolicy { sockets: false, lookups: true, socket: socket, lookup: lookup, request: request, sent: sent }
+
 effect fn main() -> Unit = {
   let wasm = fs.read_bytes("guest.wasm")!
   let data = wasmhost.preopen_read("data", "/data")!
   let cache = wasmhost.preopen_write("cache", "/compiled")!
   let c = wasmhost.GuestCommand { args: ["guest"], dirs: [data], capture: 65536, timeout_ms: 5000, compiled_dir: some(cache) }
   show(wasmhost.run(wasm, c)!)!
-  let policy = wasmhost.GuestPolicy { sockets: false, lookups: true, socket: socket, lookup: lookup, request: request, sent: sent }
-  show(wasmhost.run_with(wasm, c, policy)!)!
+  show(wasmhost.run_with(wasm, c, POLICY)!)!
+  match wasmhost.prepare(wasm, c, 4)! {
+    Ready(g) => match wasmhost.invoke_with(g, wasmhost.GuestCall {}, POLICY)! {
+      Finished(run) => show(run)!,
+      PoolFull => println("every slot is in use"),
+    },
+    DoesNotFit(why) => println("not for the pool: ${why}"),
+  }
 }

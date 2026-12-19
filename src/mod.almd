@@ -7,10 +7,11 @@
 // are one record, `GuestCommand`, and each field opens one thing: a field left
 // at its default opens nothing. A guest given only its bytes runs with no
 // arguments, no environment, no stdin, no directory, no network and no limit.
-// `run_with` hands the guest a network whose every use a `GuestPolicy`
-// decides: its socket uses, its name lookups and its outgoing wasi:http
-// requests, each a question this module takes from the run and answers with
-// the policy's functions, on the thread that started the run.
+// `run_with`, and `invoke_with` for a guest `prepare` compiled once, hand
+// the guest a network whose every use a `GuestPolicy` decides: its socket
+// uses, its name lookups and its outgoing wasi:http requests, each a
+// question this module takes from the run and answers with the policy's
+// functions, on the thread that started the run.
 //
 // Everything that decides is here: what each field means, whether the
 // settings are valid, the digest a compiled guest is found again by, what an
@@ -291,8 +292,14 @@ effect fn run_with(wasm: Bytes, c: GuestCommand, policy: GuestPolicy) -> Result[
   )
   let (kind, handle, text, _, _) = frame_of(started)
   guard kind == 8 else err("wasmhost.run_with: ${text}")
-  // Each step answers the question before it (none for the first) and
-  // brings the next one, or the end.
+  let f = answered(handle, policy)!
+  finished("wasmhost.run_with", f)
+}
+
+// The started run's steps to its end: each answers the question before it
+// (none for the first) with policy's functions and brings the next one, or
+// the frame that ends the run.
+local effect fn answered(handle: Int, policy: GuestPolicy) -> Bytes = {
   var f = __engine_step(handle, bytes.new())
   var said = frame_of(f)
   while said.0 == 9 {
@@ -300,7 +307,7 @@ effect fn run_with(wasm: Bytes, c: GuestCommand, policy: GuestPolicy) -> Result[
     f = __engine_step(handle, answer)
     said = frame_of(f)
   }
-  finished("wasmhost.run_with", f)
+  f
 }
 
 // The answer to one question, both as the engine's frame.rs writes them:
@@ -448,8 +455,7 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
 
 /// Runs the prepared guest g to its end in a fresh instance, on the calling thread, with no network. err when the run cannot start.
 effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
-  check_env("wasmhost.invoke", call.env)!
-  guard guest_workdir(g) == "" or not list.contains(names(call.env), "PWD") else err("wasmhost.invoke: the guest was prepared with a workdir, told to it as PWD, and the call gives PWD too; leave one out")
+  check_call("wasmhost.invoke", g, call)!
   // A prepared guest may share this program's stdout: what the program wrote comes first.
   io.print("")
   let f = __engine_invoke(guest_handle(g), call.stdin ?? bytes.new(), names(call.env), values(call.env))
@@ -459,6 +465,43 @@ effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
     let done = finished("wasmhost.invoke", f)!
     ok(Finished(done))
   }
+}
+
+/// Runs the prepared guest g as invoke does, with the network policy decides, as run_with gives one. The guest runs on this thread, and each question its network asks is answered here by policy's functions, one at a time, between its steps. err when the run cannot start.
+effect fn invoke_with(g: Guest, call: GuestCall, policy: GuestPolicy) -> Result[GuestInvoked, String] = {
+  check_call("wasmhost.invoke_with", g, call)!
+  io.print("")
+  let started = __engine_invoke_with(guest_handle(g), call.stdin ?? bytes.new(), names(call.env), values(call.env), policy.sockets, policy.lookups)
+  let (kind, handle, text, _, _) = frame_of(started)
+  if kind == 4 then ok(PoolFull)
+  else if kind != 8 then err("wasmhost.invoke_with: ${text}")
+  else {
+    let f = answered(handle, policy)!
+    let (ended, _, _, _, _) = frame_of(f)
+    if ended == 4 then ok(PoolFull)
+    else {
+      let done = finished("wasmhost.invoke_with", f)!
+      ok(Finished(done))
+    }
+  }
+}
+
+/// Names the prepared guest g name, in place of the guest that had the name, so that guest_named finds it on any thread of this program. An http app reads no local of main (E095), so a guest it invokes is found by its name.
+effect fn name_guest(g: Guest, name: String) -> Unit = {
+  let _ = __engine_name(0, name, guest_handle(g))
+  ()
+}
+
+/// The prepared guest named name by name_guest, or none.
+effect fn guest_named(name: String) -> Guest? = {
+  let (_, number, workdir, _, _) = frame_of(__engine_named(0, name))
+  if number == 0 then none else some(Guest((number, workdir)))
+}
+
+local fn check_call(call: String, g: Guest, c: GuestCall) -> Unit! = {
+  check_env(call, c.env)!
+  guard guest_workdir(g) == "" or not list.contains(names(c.env), "PWD") else err("${call}: the guest was prepared with a workdir, told to it as PWD, and the call gives PWD too; leave one out")
+  ()
 }
 
 local fn guest_handle(g: Guest) -> Int = match g {
@@ -586,3 +629,15 @@ local fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_n
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "invoke")
 local fn __engine_invoke(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String]) -> Bytes = _
+
+@category("Wasm", "Net.fetch")
+@extern(rust, "wasmhost_engine", "invoke_with")
+local fn __engine_invoke_with(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String], sockets: Bool, lookups: Bool) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "name")
+local fn __engine_name(kind: Int, name: String, handle: Int) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "named")
+local fn __engine_named(kind: Int, name: String) -> Bytes = _
