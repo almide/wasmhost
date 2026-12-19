@@ -19,6 +19,7 @@
 // - frame.rs     a question as the program reads it, and its answer
 // - kept.rs      compiled code kept on disk between programs (#5198)
 // - kept_load.rs the one `unsafe` line: loading such code
+// - usage.rs     what a run used: its thread's CPU time, its peak memory
 // - tls_offer.rs the TLS offer of Almide's `http` client, for a request sent
 //
 // A run with a network (start_with) runs on wasmtime-wasi's runtime threads.
@@ -28,7 +29,11 @@
 // here calls back into Almide.
 //
 // Each call answers one frame of cells (each an i64 LE length and that many
-// bytes): kind, number, text, stdout, stderr. src/mod.almd reads it.
+// bytes): kind, number, text, stdout, stderr. src/mod.almd reads it. A frame
+// that ends a run (kinds 0 to 3) has three more, what the run used: the CPU
+// time of the thread that ran the guest in microseconds, the most linear
+// memory it held at once in bytes, and 1 when the memory ceiling refused a
+// growth (else 0).
 // kind: 0 exited (number: its code), 1 past its deadline, 2 out of fuel,
 // 3 trapped (text: what the trap says), 4 not run because every instance a
 // prepared guest may have is in use, 5 could not start (text: why),
@@ -40,7 +45,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex, RwLock};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
@@ -48,7 +53,7 @@ use std::time::{Duration, Instant};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 use wasmtime::component::{Accessor, Component, HasData, Linker as ComponentLinker, Resource, ResourceTable};
-use wasmtime::{Config, Engine, Error, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
+use wasmtime::{Config, Engine, Error, InstancePre, Linker, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
 use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::sockets::{SocketAddrUse, WasiSocketsCtxView, WasiSocketsView};
@@ -71,8 +76,22 @@ const ASKED: i64 = 9;
 fn frame(kind: i64, number: i64, text: &str, out: &[u8], err: &[u8]) -> Vec<u8> {
     let mut f = Vec::new();
     for cell in [&kind.to_le_bytes()[..], &number.to_le_bytes()[..], text.as_bytes(), out, err] {
-        f.extend_from_slice(&(cell.len() as i64).to_le_bytes());
-        f.extend_from_slice(cell);
+        put_cell(&mut f, cell);
+    }
+    f
+}
+
+fn put_cell(f: &mut Vec<u8>, cell: &[u8]) {
+    f.extend_from_slice(&(cell.len() as i64).to_le_bytes());
+    f.extend_from_slice(cell);
+}
+
+/// A run's end, with what it used after it.
+fn ended_frame(kind: i64, number: i64, text: &str, out: &[u8], err: &[u8], used: Used) -> Vec<u8> {
+    let mut f = frame(kind, number, text, out, err);
+    let as_i64 = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    for n in [as_i64(used.cpu_us), as_i64(used.memory_peak_bytes as u64), i64::from(used.memory_limit_hit)] {
+        put_cell(&mut f, &n.to_le_bytes());
     }
     f
 }
@@ -102,6 +121,9 @@ struct Settings {
     timeout_ms: u64,
     /// Where the guest's compiled code is kept between programs.
     keep: Option<Keep>,
+    /// The guest's working directory, as a component is told it
+    /// (`initial-cwd`); empty for none. src/mod.almd puts it in PWD too.
+    workdir: String,
 }
 
 /// The directory compiled code is kept in. `readonly`: code there is loaded,
@@ -125,6 +147,7 @@ fn settings_of(
     timeout_ms: i64,
     compiled_dir: &str,
     compiled_readonly: bool,
+    workdir: &str,
 ) -> Settings {
     Settings {
         args: args.to_vec(),
@@ -140,6 +163,7 @@ fn settings_of(
         fuel: fuel.max(0).unsigned_abs(),
         timeout_ms: timeout_ms.max(0).unsigned_abs(),
         keep: (!compiled_dir.is_empty()).then(|| Keep { dir: compiled_dir.to_string(), readonly: compiled_readonly }),
+        workdir: workdir.to_string(),
     }
 }
 
@@ -316,7 +340,7 @@ enum Answer {
 /// What a run sends to the thread that takes its steps.
 enum Message {
     Ask(Call, tokio::sync::oneshot::Sender<Answer>),
-    Done(Reached),
+    Done(Reached, Used),
 }
 
 /// The guest's side of the channel to the program.
@@ -438,6 +462,9 @@ fn wasi_builder(settings: &Settings, stdin: Input, capture: Option<&Capture>, bi
     for (name, value) in &settings.env {
         wasi.env(name, value);
     }
+    if !settings.workdir.is_empty() {
+        wasi.initial_cwd(&settings.workdir);
+    }
     match stdin {
         Input::Closed => {}
         Input::Inherited => {
@@ -498,13 +525,13 @@ fn given(settings: &Settings, stdin: Input, capture: Option<&Capture>, net: Opti
 
 struct ModuleCtx {
     wasi: WasiP1Ctx,
-    limits: StoreLimits,
+    limits: Measured,
 }
 
 struct ComponentCtx {
     wasi: WasiCtx,
     table: ResourceTable,
-    limits: StoreLimits,
+    limits: Measured,
     http: WasiHttpCtx,
     outgoing: Outgoing,
     /// The guest's binds, when the program lets it have sockets.
@@ -532,6 +559,7 @@ include!("wasmhost_engine/binds.rs");
 include!("wasmhost_engine/replace.rs");
 include!("wasmhost_engine/net.rs");
 include!("wasmhost_engine/frame.rs");
+include!("wasmhost_engine/usage.rs");
 
 // The HTTPS offer of Almide's `http` client, so a guest's request goes out
 // with the same handshake (rustls's ring provider, X25519MLKEM768 first).
@@ -637,9 +665,10 @@ fn limit<T: 'static>(store: &mut Store<T>, settings: &Settings, deadline: Deadli
     }
 }
 
-fn store_limits(settings: &Settings) -> StoreLimits {
+fn store_limits(settings: &Settings, usage: &Arc<Usage>) -> Measured {
     let builder = StoreLimitsBuilder::new();
-    if settings.memory_bytes > 0 { builder.memory_size(settings.memory_bytes).build() } else { builder.build() }
+    let inner = if settings.memory_bytes > 0 { builder.memory_size(settings.memory_bytes).build() } else { builder.build() };
+    Measured { inner, usage: usage.clone(), ceiling: settings.memory_bytes }
 }
 
 /// Why a guest's entry point was not reached.
@@ -659,17 +688,20 @@ fn not_instantiated(error: Error) -> NotRun {
     }
 }
 
-async fn run_linked(engine: &Engine, linked: &Linked, given: Given, settings: &Settings, deadline: Deadline) -> Reached {
+/// Runs a linked guest on this thread (its future is polled here) and
+/// measures it into `usage`, from its instantiation to its end.
+async fn run_linked(engine: &Engine, linked: &Linked, given: Given, settings: &Settings, deadline: Deadline, usage: &Arc<Usage>) -> Reached {
     match linked {
-        Linked::Module(pre) => run_module(engine, pre, given, settings, deadline).await,
-        Linked::Component(command) => run_component(engine, command, given, settings, deadline).await,
+        Linked::Module(pre) => run_module(engine, pre, given, settings, deadline, usage).await,
+        Linked::Component(command) => run_component(engine, command, given, settings, deadline, usage).await,
     }
 }
 
-async fn run_module(engine: &Engine, pre: &InstancePre<ModuleCtx>, mut given: Given, settings: &Settings, deadline: Deadline) -> Reached {
-    let mut store = Store::new(engine, ModuleCtx { wasi: given.wasi.build_p1(), limits: store_limits(settings) });
+async fn run_module(engine: &Engine, pre: &InstancePre<ModuleCtx>, mut given: Given, settings: &Settings, deadline: Deadline, usage: &Arc<Usage>) -> Reached {
+    let mut store = Store::new(engine, ModuleCtx { wasi: given.wasi.build_p1(), limits: store_limits(settings, usage) });
     store.limiter(|ctx| &mut ctx.limits);
     limit(&mut store, settings, deadline);
+    usage.guest_starts();
     let instance = pre.instantiate_async(&mut store).await.map_err(not_instantiated)?;
     let start = instance
         .get_typed_func::<(), ()>(&mut store, "_start")
@@ -677,11 +709,11 @@ async fn run_module(engine: &Engine, pre: &InstancePre<ModuleCtx>, mut given: Gi
     Ok(deadline.hold(start.call_async(&mut store, ())).await)
 }
 
-fn component_ctx(mut given: Given, settings: &Settings) -> ComponentCtx {
+fn component_ctx(mut given: Given, settings: &Settings, usage: &Arc<Usage>) -> ComponentCtx {
     ComponentCtx {
         wasi: given.wasi.build(),
         table: ResourceTable::new(),
-        limits: store_limits(settings),
+        limits: store_limits(settings, usage),
         http: WasiHttpCtx::new(),
         outgoing: Outgoing { asker: given.asker },
         binds: given.binds,
@@ -690,10 +722,11 @@ fn component_ctx(mut given: Given, settings: &Settings) -> ComponentCtx {
     }
 }
 
-async fn run_component(engine: &Engine, command: &Command, given: Given, settings: &Settings, deadline: Deadline) -> Reached {
-    let mut store = Store::new(engine, component_ctx(given, settings));
+async fn run_component(engine: &Engine, command: &Command, given: Given, settings: &Settings, deadline: Deadline, usage: &Arc<Usage>) -> Reached {
+    let mut store = Store::new(engine, component_ctx(given, settings, usage));
     store.limiter(|ctx| &mut ctx.limits);
     limit(&mut store, settings, deadline);
+    usage.guest_starts();
     let ran: Result<Result<(), ()>, Error> = match command {
         Command::P3(pre) => {
             let command = pre.instantiate_async(&mut store).await.map_err(not_instantiated)?;
@@ -718,15 +751,16 @@ async fn run_component(engine: &Engine, command: &Command, given: Given, setting
     })
 }
 
-/// A run's end as a frame, with what the guest wrote when it was kept.
-fn end_frame(reached: Reached, capture: Option<&Capture>) -> Vec<u8> {
+/// A run's end as a frame, with what the guest wrote when it was kept and
+/// what it used.
+fn end_frame(reached: Reached, capture: Option<&Capture>, used: Used) -> Vec<u8> {
     let (out, err) = match capture {
         Some(capture) => (capture.out.contents().to_vec(), capture.err.contents().to_vec()),
         None => (Vec::new(), Vec::new()),
     };
     let (kind, number, text) = match reached {
-        Err(NotRun::PoolFull) => (POOL_FULL, 0, String::new()),
-        Err(NotRun::Because(why)) => (NOT_STARTED, 0, why),
+        Err(NotRun::PoolFull) => return frame(POOL_FULL, 0, "", &[], &[]),
+        Err(NotRun::Because(why)) => return not_started(why),
         Ok(Ok(())) => (EXITED, 0, String::new()),
         Ok(Err(error)) => match (error.downcast_ref::<I32Exit>(), error.downcast_ref::<Trap>()) {
             // proc_exit arrives as an error but is an ordinary exit.
@@ -736,7 +770,7 @@ fn end_frame(reached: Reached, capture: Option<&Capture>) -> Vec<u8> {
             _ => (TRAPPED, 0, format!("{error:#}")),
         },
     };
-    frame(kind, number, &text, &out, &err)
+    ended_frame(kind, number, &text, &out, &err, used)
 }
 
 /// Runs `wasm` to its end with no network. stdin_mode: 0 closed, 1 this
@@ -760,8 +794,9 @@ pub fn run(
     timeout_ms: i64,
     compiled_dir: &str,
     compiled_readonly: bool,
+    workdir: &str,
 ) -> Vec<u8> {
-    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly);
+    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly, workdir);
     let started = (|| {
         let ceilings = Ceilings::of(&settings, false);
         let engine = shared_engine(ceilings)?;
@@ -775,8 +810,9 @@ pub fn run(
         Err(why) => return not_started(why),
     };
     let deadline = Deadline::arm(settings.timeout_ms);
-    let reached = wasmtime_wasi::runtime::in_tokio(run_linked(&engine, &linked, given, &settings, deadline));
-    end_frame(reached, capture.as_ref())
+    let usage = Usage::new();
+    let reached = wasmtime_wasi::runtime::in_tokio(run_linked(&engine, &linked, given, &settings, deadline, &usage));
+    end_frame(reached, capture.as_ref(), usage.used())
 }
 
 // ── A run with a network, its questions taken one step at a time ───────────
@@ -785,7 +821,7 @@ pub fn run(
 struct StartedRun {
     rx: mpsc::Receiver<Message>,
     // Held until the run ends: dropping it stops the run.
-    _task: wasmtime_wasi::runtime::AbortOnDropJoinHandle<()>,
+    _stop: tokio::sync::oneshot::Sender<()>,
     capture: Option<Capture>,
     /// The question the program was last given, waiting for its answer.
     pending: Option<(i64, tokio::sync::oneshot::Sender<Answer>)>,
@@ -798,7 +834,10 @@ static NEXT_RUN: AtomicI64 = AtomicI64::new(1);
 /// Starts `wasm` as `run` does, on the runtime's threads, with a network:
 /// sockets when `sockets` (each use a question), name lookups when `lookups`
 /// (each name a question), and outgoing wasi:http (each request a question).
-/// The frame is the run's handle, for `step`.
+/// The frame is the run's handle, for `step`. The guest runs on a thread of
+/// its own, which polls it from its instantiation to its end, so that the
+/// CPU time of that thread is the guest's; what it does on the runtime's
+/// threads besides (a request sent on, say) is not counted, as for `run`.
 #[allow(clippy::too_many_arguments)]
 pub fn start_with(
     wasm: &[u8],
@@ -817,10 +856,11 @@ pub fn start_with(
     timeout_ms: i64,
     compiled_dir: &str,
     compiled_readonly: bool,
+    workdir: &str,
     sockets: bool,
     lookups: bool,
 ) -> Vec<u8> {
-    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly);
+    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly, workdir);
     let (tx, rx) = mpsc::channel::<Message>();
     let started = (|| {
         let ceilings = Ceilings::of(&settings, false);
@@ -835,15 +875,30 @@ pub fn start_with(
         Err(why) => return not_started(why),
     };
     let deadline = Deadline::arm(settings.timeout_ms);
-    let task = wasmtime_wasi::runtime::spawn(async move {
-        let reached = match link_guest(&engine, &code) {
-            Ok(linked) => run_linked(&engine, &linked, given, &settings, deadline).await,
-            Err(why) => Err(NotRun::Because(why)),
-        };
-        let _ = tx.send(Message::Done(reached));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::Builder::new().name("wasmhost-guest".to_string()).spawn(move || {
+        let usage = Usage::new();
+        let reached = wasmtime_wasi::runtime::in_tokio(async {
+            let run = async {
+                match link_guest(&engine, &code) {
+                    Ok(linked) => run_linked(&engine, &linked, given, &settings, deadline, &usage).await,
+                    Err(why) => Err(NotRun::Because(why)),
+                }
+            };
+            tokio::select! {
+                reached = run => Some(reached),
+                _ = stopped => None,
+            }
+        });
+        if let Some(reached) = reached {
+            let _ = tx.send(Message::Done(reached, usage.used()));
+        }
     });
+    if let Err(error) = thread {
+        return not_started(format!("cannot start the guest's thread: {error}"));
+    }
     let handle = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    let run = StartedRun { rx, _task: task, capture, pending: None };
+    let run = StartedRun { rx, _stop: stop, capture, pending: None };
     held(&STARTED_RUNS).insert(handle, Arc::new(Mutex::new(run)));
     frame(STARTED, handle, "", &[], &[])
 }
@@ -867,9 +922,9 @@ pub fn step(handle: i64, answer: &[u8]) -> Vec<u8> {
             run.pending = Some((kind, reply));
             frame(ASKED, kind, "", &question, &[])
         }
-        Ok(Message::Done(reached)) => {
+        Ok(Message::Done(reached, used)) => {
             held(&STARTED_RUNS).remove(&handle);
-            end_frame(reached, run.capture.as_ref())
+            end_frame(reached, run.capture.as_ref(), used)
         }
         Err(_) => {
             held(&STARTED_RUNS).remove(&handle);
@@ -911,9 +966,10 @@ pub fn prepare(
     timeout_ms: i64,
     compiled_dir: &str,
     compiled_readonly: bool,
+    workdir: &str,
     slots: i64,
 ) -> Vec<u8> {
-    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly);
+    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly, workdir);
     let ceilings = Ceilings::of(&settings, true);
     let fitted = shared_engine(ceilings).and_then(|engine| Ok((compiled(ceilings, &engine, wasm, digest, settings.keep.as_ref())?, engine)));
     let (code, engine) = match fitted {
@@ -984,6 +1040,7 @@ pub fn invoke(handle: i64, stdin: &[u8], env_names: &[String], env_values: &[Str
     for (name, value) in env_names.iter().zip(env_values) {
         given.wasi.env(name, value);
     }
-    let reached = wasmtime_wasi::runtime::in_tokio(run_linked(engine, linked, given, settings, Deadline::arm(settings.timeout_ms)));
-    end_frame(reached, capture.as_ref())
+    let usage = Usage::new();
+    let reached = wasmtime_wasi::runtime::in_tokio(run_linked(engine, linked, given, settings, Deadline::arm(settings.timeout_ms), &usage));
+    end_frame(reached, capture.as_ref(), usage.used())
 }

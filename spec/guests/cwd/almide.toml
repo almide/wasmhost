@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The guest spec/wasmhost_test.almd runs for a working directory: an Almide
+# program built to a WASI 0.3 component (`almide build --target wasm`), which
+# CI builds before the tests and nothing commits. What it reaches is its
+# host's to decide, so it is granted every file and variable here.
+[package]
+name = "guests"
+version = "0.1.0"
+
+[permissions]
+allow = ["FS.read", "IO.stdout", "Env.read"]
+fs = { read = ["*"] }
+env = ["*"]

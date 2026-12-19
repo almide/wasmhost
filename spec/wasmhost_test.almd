@@ -232,3 +232,146 @@ test "runs that start together, with one compiled_dir, all run and leave one who
   assert_eq(again.ended, wasmhost.Exited(0))
   fs.remove_all(dir)!
 }
+
+test "configurations of the engine keep their code under names of their own" {
+  // Fuel, a deadline and a pool each change what wasmtime compiles, and so
+  // the engine part of the name: each is kept beside the others, none
+  // replacing another. (Another wasmtime finds another name the same way:
+  // its version is part of what the engine part is a hash of.)
+  let dir = fs.create_temp_dir("wasmhost-kept")!
+  let kept = wasmhost.preopen_write(dir, "/compiled")!
+  let g = variant("configs")!
+  let _ = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept) })!
+  let _ = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept), fuel: 1000000 })!
+  let _ = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept), timeout_ms: 5000 })!
+  let _ = wasmhost.prepare(g, wasmhost.GuestCommand { compiled_dir: some(kept) }, 1)!
+  let files = kept_files(dir)!
+  assert_eq(list.len(files), 4)
+  let prefix = "module-${hash.sha256_hex(g)}-"
+  for file in files {
+    assert(string.starts_with(file, prefix))
+  }
+  let engines = files |> list.map((file) => string.drop(file, string.len(prefix)))
+  assert_eq(list.len(list.unique(engines)), 4)
+  // Each is loaded again by its own configuration, not written over.
+  let before = files |> list.map((file) => fs.stat("${dir}/${file}")!.inode)
+  forget("configs")!
+  let _ = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept), fuel: 1000000 })!
+  let _ = wasmhost.run(g, wasmhost.GuestCommand { compiled_dir: some(kept), timeout_ms: 5000 })!
+  assert_eq(kept_files(dir)!, files)
+  assert_eq(files |> list.map((file) => fs.stat("${dir}/${file}")!.inode), before)
+  fs.remove_all(dir)!
+}
+
+// ── What a run used ──
+
+effect fn no_socket(used: String, address: String, port: Int) -> wasmhost.GuestSocket = Deny
+
+effect fn no_lookup(name: String) -> List[String]? = none
+
+effect fn no_request(r: wasmhost.GuestRequest) -> wasmhost.GuestReply = Refuse
+
+effect fn nothing_sent(r: wasmhost.GuestRequest, s: wasmhost.GuestSent) -> Unit = ()
+
+let CLOSED = wasmhost.GuestPolicy { sockets: false, lookups: false, socket: no_socket, lookup: no_lookup, request: no_request, sent: nothing_sent }
+
+// A WASI 0.1 guest's memory is its one page (64 KiB) to start with.
+let PAGE = 65536
+
+test "a busy guest's CPU time is counted, and a guest that does nothing holds its first page" {
+  let busy = wasmhost.run(guest(SPIN)!, wasmhost.GuestCommand { timeout_ms: 300 })!
+  assert_eq(busy.ended, wasmhost.PastDeadline)
+  assert(busy.usage.cpu_us > 50000)
+  assert(busy.usage.cpu_us < 30000000)
+  assert_eq(busy.usage.memory_peak_bytes, PAGE)
+  assert(not busy.usage.memory_limit_hit)
+  let idle = wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand {})!
+  assert_eq(idle.usage.memory_peak_bytes, PAGE)
+  assert(idle.usage.cpu_us < busy.usage.cpu_us)
+}
+
+test "the peak memory is what the guest grew to, and a refused growth is a limit hit" {
+  let free = wasmhost.run(guest(GROW)!, wasmhost.GuestCommand {})!
+  assert_eq(free.ended, wasmhost.Exited(0))
+  assert_eq(free.usage.memory_peak_bytes, PAGE + 256 * PAGE)
+  assert(not free.usage.memory_limit_hit)
+  let held = wasmhost.run(guest(GROW)!, wasmhost.GuestCommand { memory_bytes: 1048576 })!
+  assert_eq(held.ended, wasmhost.Exited(3))
+  assert_eq(held.usage.memory_peak_bytes, PAGE)
+  assert(held.usage.memory_limit_hit)
+  // A ceiling the guest stays under is not hit.
+  let under = wasmhost.run(guest(GROW)!, wasmhost.GuestCommand { memory_bytes: 64 * 1048576 })!
+  assert_eq(under.ended, wasmhost.Exited(0))
+  assert(not under.usage.memory_limit_hit)
+}
+
+test "a prepared guest's run says what it used, each run its own" {
+  match wasmhost.prepare(guest(GROW)!, wasmhost.GuestCommand { memory_bytes: 1048576 }, 1)! {
+    Ready(g) => {
+      for _ in 0..<2 {
+        match wasmhost.invoke(g, wasmhost.GuestCall {})! {
+          Finished(run) => {
+            assert_eq(run.ended, wasmhost.Exited(3))
+            assert_eq(run.usage.memory_peak_bytes, PAGE)
+            assert(run.usage.memory_limit_hit)
+          },
+          PoolFull => assert(false),
+        }
+      }
+    },
+    DoesNotFit(why) => assert_eq(why, ""),
+  }
+}
+
+test "a run with a network says what it used, its CPU time counted on the guest's own thread" {
+  let busy = wasmhost.run_with(guest(SPIN)!, wasmhost.GuestCommand { timeout_ms: 300 }, CLOSED)!
+  assert_eq(busy.ended, wasmhost.PastDeadline)
+  assert(busy.usage.cpu_us > 50000)
+  let held = wasmhost.run_with(guest(GROW)!, wasmhost.GuestCommand { memory_bytes: 1048576 }, CLOSED)!
+  assert_eq(held.ended, wasmhost.Exited(3))
+  assert_eq(held.usage.memory_peak_bytes, PAGE)
+  assert(held.usage.memory_limit_hit)
+}
+
+// ── A working directory ──
+
+effect fn built(file: String) -> Bytes = {
+  guard fs.exists(file) else err("${file} is not built: build it with `almide build --target wasm` first (see the README)")
+  fs.read_bytes(file)!
+}
+
+test "an Almide guest is told its working directory, and a relative path is found there" {
+  let dir = fs.create_temp_dir("wasmhost-workdir")!
+  fs.mkdir_p(dir + "/sub")!
+  fs.write_bytes(dir + "/in.txt", bytes.from_string("at the top\n"))!
+  fs.write_bytes(dir + "/sub/in.txt", bytes.from_string("in sub\n"))!
+  let work = wasmhost.preopen_read(dir, "/work")!
+  let here = built("spec/guests/cwd/here.wasm")!
+  let top = wasmhost.run(here, wasmhost.GuestCommand { capture: 1024, dirs: [work], workdir: "/work" })!
+  assert_eq(top.ended, wasmhost.Exited(0))
+  assert_eq(text_of(top.stdout), "/work\nat the top\n")
+  let sub = wasmhost.run(here, wasmhost.GuestCommand { capture: 1024, dirs: [work], workdir: "/work/sub" })!
+  assert_eq(sub.ended, wasmhost.Exited(0))
+  assert_eq(text_of(sub.stdout), "/work/sub\nin sub\n")
+  // The same through run_with and a prepared guest.
+  let networked = wasmhost.run_with(here, wasmhost.GuestCommand { capture: 1024, dirs: [work], workdir: "/work/sub" }, CLOSED)!
+  assert_eq(text_of(networked.stdout), "/work/sub\nin sub\n")
+  match wasmhost.prepare(here, wasmhost.GuestCommand { capture: 1024, dirs: [work], workdir: "/work" }, 1)! {
+    Ready(g) => match wasmhost.invoke(g, wasmhost.GuestCall {})! {
+      Finished(run) => assert_eq(text_of(run.stdout), "/work\nat the top\n"),
+      PoolFull => assert(false),
+    },
+    DoesNotFit(why) => assert_eq(why, ""),
+  }
+  fs.remove_all(dir)!
+}
+
+test "a working directory is an absolute path, and PWD is not given twice" {
+  assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { workdir: "work" })))
+  assert(result.is_err(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { workdir: "/work", env: [("PWD", "/elsewhere")] })))
+  assert(result.is_ok(wasmhost.run(guest(EMPTY)!, wasmhost.GuestCommand { env: [("PWD", "/elsewhere")] })))
+  match wasmhost.prepare(guest(ECHO)!, wasmhost.GuestCommand { workdir: "/work" }, 1)! {
+    Ready(g) => assert(result.is_err(wasmhost.invoke(g, wasmhost.GuestCall { env: [("PWD", "/elsewhere")] }))),
+    DoesNotFit(why) => assert_eq(why, ""),
+  }
+}

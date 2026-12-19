@@ -27,18 +27,18 @@
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:RZwVNcugL8Q6CXES/OlY+h41DjXC5JMGM68pAvSO8oM="
+native_tree = "h1:LiU7Dt5blEPcoEvJARifeZuvlo7v8x9d50CBeq8yitI="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
 
 [[fn]]
 file = "src/mod.almd"
 name = "__engine_run"
-decl = "sha256:95295e9aa15dba59bf38675a9430443bbf33e63ffb87a1078548c5edf726297f"
+decl = "sha256:6f6a59f848dc1c709b5e518b168340af66a68f937800c3a4ee4d264695bfbf7b"
 
 [[fn]]
 file = "src/mod.almd"
 name = "__engine_start_with"
-decl = "sha256:972cc2c0a339809052d90aadf006d14ac70b10afffe169fa8d59b756d21fd004"
+decl = "sha256:f2c95ed698c023d0b8cb368f2af5a05706b75c7a59992b0c914d5e17f474b91d"
 
 [[fn]]
 file = "src/mod.almd"
@@ -48,7 +48,7 @@ decl = "sha256:b362250bf64ddb732205f29bb1043b31442bc2be8f40df1c5386f655102fbef9"
 [[fn]]
 file = "src/mod.almd"
 name = "__engine_prepare"
-decl = "sha256:bf0a883ed6c420ad39b0ecb4d0b39c6b7676f12a8c032e2eec1a2dc1a58dd677"
+decl = "sha256:c77048c9ee8e8159f3474b5abadb8599b455a89a416dcbfe5a8264d5ea112728"
 
 [[fn]]
 file = "src/mod.almd"
@@ -87,7 +87,7 @@ default_features = false
 name = "rustix"
 version = "1.1.6"
 checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
-features = ["process"]
+features = ["process", "time"]
 default_features = true
 
 [[crate]]

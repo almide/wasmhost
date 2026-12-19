@@ -44,12 +44,45 @@ network and no limit.
 | `fuel: Int` | `0` | `0`: no ceiling. Otherwise the guest stops (`OutOfFuel`) when it has used this much. |
 | `timeout_ms: Int` | `0` | `0`: no ceiling. Otherwise the guest stops (`PastDeadline`) after this long. |
 | `compiled_dir: Preopen?` | `none` | A directory the guest's compiled code is kept in, for the next program that runs it (below). The guest does not see it. |
+| `workdir: String` | `""` | Nothing: the directory the guest starts in, an absolute guest path, where a relative path it opens is found (below). |
 
 A directory is not a string. `preopen_read(host, guest)` and
 `preopen_write(host, guest)` make a `Preopen`, and only they do: each lists
 the host directory (and `preopen_write` also makes it where it already is), so
 `[permissions] fs` judges it there, and refuses one outside its scope, before
 any guest sees it.
+
+A working directory is a convention of the guest's own runtime, since
+WebAssembly has no process to hold one. `workdir` is told to the guest as
+`PWD` in its environment, after the variables of `env`, and to a component as
+`wasi:cli`'s `initial-cwd`. Almide and Go programs read `PWD`, so a relative
+path they open is found there; a C, C++ or Rust program built on wasi-libc
+reads neither yet and starts at `/`. It opens nothing: for the guest to reach
+it, it is a directory of `dirs`. A `workdir` that is not absolute, or one
+given with a `PWD` in `env` (or in a prepared guest's `GuestCall.env`), does
+not start.
+
+## What a run used
+
+Every `GuestRun` says what the run used, measured where only wasmtime sees it:
+
+```almide
+type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool }
+```
+
+- `cpu_us`: the CPU time of the thread that ran the guest, in microseconds,
+  from its instantiation to its end. Compiling and linking are before it and
+  not counted, nor what the host does for the guest on other threads (a
+  request `run_with` sends on, say). `run` and `invoke` run the guest on the
+  calling thread; `run_with` on a thread of its own, for this.
+- `memory_peak_bytes`: the most linear memory the guest held at once, in
+  bytes: what its memories were granted, summed, which is their peak, since a
+  linear memory never shrinks. Tables, stacks and what the host holds are not
+  counted.
+- `memory_limit_hit`: `memory_bytes` refused a growth past it.
+
+These are the measures, by the same definitions, of the `run` line Nautra's
+audit record writes.
 
 ## A guest's network
 
@@ -123,8 +156,8 @@ that runs the guest loads it instead. From `preopen_write` code is loaded and
 kept; from `preopen_read` only loaded.
 
 - **Its name** is the guest's kind, the SHA-256 of its bytes, and a hash of
-  wasmtime's compatibility key for the engine (its version, every setting
-  that changes the code, and the machine):
+  wasmtime's compatibility key for the engine (its full version, every
+  setting that changes the code, and the machine):
   `component-<sha256>-<engine>.cwasm` or `module-<…>`. Another wasmtime or
   another setting (fuel, a deadline, a pool) finds another file.
 - **What is loaded** is native code, and runs as it is, so a file is loaded
@@ -148,9 +181,10 @@ digest, with or without `compiled_dir`.
 ## API
 
 ```almide
-type GuestCommand = { args, env, stdin, inherit_stdin, capture, dirs, memory_bytes, fuel, timeout_ms, compiled_dir }   // above
+type GuestCommand = { args, env, stdin, inherit_stdin, capture, dirs, memory_bytes, fuel, timeout_ms, compiled_dir, workdir }   // above
 type GuestEnd = | Exited(Int) | PastDeadline | OutOfFuel | Trapped(String)
-type GuestRun = { ended: GuestEnd, stdout: Bytes, stderr: Bytes }
+type GuestRun = { ended: GuestEnd, stdout: Bytes, stderr: Bytes, usage: GuestUsage }
+type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool }   // above
 mod type Preopen
 
 effect fn preopen_read(host: String, guest: String) -> Result[Preopen, String]
@@ -185,7 +219,8 @@ effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String]
 `err` only when the run cannot start: bytes that are not WebAssembly or not a
 WASI command, settings that are not valid (a negative limit, an environment
 name with `=`, a NUL in an argument, stdin both given and inherited, two
-directories at one guest path), or a directory that cannot be opened.
+directories at one guest path, a `workdir` that is not absolute or with a
+`PWD` in `env`), or a directory that cannot be opened.
 
 `prepare` compiles and links a guest once, for wasmtime's pooling allocator,
 and `invoke` runs it in a fresh instance each time, on the calling thread,
@@ -208,7 +243,7 @@ it writes (`IO.stdout`):
 
 ```toml
 [dependencies]
-wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.1.0" }
+wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.1.1" }
 
 [permissions]
 allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
@@ -245,11 +280,13 @@ provenance from the standard-library module this package replaces.
 for guest in fetch dial look; do
   (cd spec/guests/net && almide build --target wasm "$guest.almd" -o "$guest.wasm")
 done
+(cd spec/guests/cwd && almide build --target wasm here.almd -o here.wasm)
 almide test --locked spec/
 ```
 
 `spec/wasmhost_test.almd` runs small WASI 0.1 guests (assembled by
-`spec/guests/guests.py`) and checks the kept code. `spec/network_test.almd`
+`spec/guests/guests.py`), checks the kept code and what a run used, and runs
+`spec/guests/cwd/here.almd`, built as above, in a working directory. `spec/network_test.almd`
 runs the Almide programs in `spec/guests/net/`, built to WASI 0.3 components
 as above, under policies, against an HTTP server on 127.0.0.1
 (`spec/guests/server.py`, which needs `python3`).
@@ -260,13 +297,13 @@ as above, under policies, against an HTTP server on 127.0.0.1
 |---|---|
 | `src/mod.almd` | the API, the checks of a command, `Preopen`, the digest, what an ending means, and how each of a guest's questions reads and is answered |
 | `native/wasmhost_engine.rs` | the wasmtime calls only: engines, compiling, linking WASI and `wasi:http`, a store under its limits, a run, a run with a network taken one question at a time, the pool |
-| `native/wasmhost_engine/` | included by it: `binds.rs`, `net.rs` (lookups, outgoing requests, sending), `replace.rs`, `frame.rs` (a question and its answer as bytes), `kept.rs` and `kept_load.rs` (compiled code on disk), `tls_offer.rs` (Almide's `http` TLS offer, copied) |
+| `native/wasmhost_engine/` | included by it: `binds.rs`, `net.rs` (lookups, outgoing requests, sending), `replace.rs`, `frame.rs` (a question and its answer as bytes), `usage.rs` (what a run used), `kept.rs` and `kept_load.rs` (compiled code on disk), `tls_offer.rs` (Almide's `http` TLS offer, copied) |
 | `spec/` | the tests above |
 | `review/` | `native.toml`, the review record; the rest is provenance from almide/almide's `docs/wasmhost-package/` |
 | `ci/` | a program granted as above, and one that tries to forge a `Preopen` and a `Guest` |
 
-The Almide side is 543 lines (`src/mod.almd`); the Rust side is 989
-(`native/wasmhost_engine.rs`) and 1,543 included from
+The Almide side is 588 lines (`src/mod.almd`); the Rust side is 1,046
+(`native/wasmhost_engine.rs`) and 1,634 included from
 `native/wasmhost_engine/` (236 of them `tls_offer.rs`), with five entry
 points (`run`, `start_with`, `step`, `prepare`, `invoke`) taking flat lists,
 numbers and bytes, and answering one byte frame that `src/mod.almd` reads.
