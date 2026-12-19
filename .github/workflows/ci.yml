@@ -48,12 +48,13 @@ jobs:
       - run: almide --version && rustc --version
       - name: Check
         run: almide check --locked src/mod.almd
-      # The guests spec/network_test.almd runs: Almide programs built to
-      # WASI 0.3 components. Nothing commits them.
+      # The guests spec/network_test.almd and spec/serve_test.almd run:
+      # Almide programs built to WASI 0.3 components, web.almd a wasi:http
+      # handler. Nothing commits them.
       - name: Build the network guests
         working-directory: spec/guests/net
         run: |
-          for guest in fetch dial look; do
+          for guest in fetch dial look web; do
             almide build --target wasm "$guest.almd" -o "$guest.wasm"
           done
       # The guest that reports its working directory, an Almide program too.
