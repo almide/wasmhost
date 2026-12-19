@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Must not compile: a Preopen and a Guest are made only by wasmhost.
+// Must not compile: a Preopen, a Guest and a Handler are made only by wasmhost.
 import wasmhost
 
 effect fn main() -> Unit = {
   let dir: wasmhost.Preopen = wasmhost.Preopen("w/etc\u{0}/etc")
   let g: wasmhost.Guest = wasmhost.Guest(1)
+  let h: wasmhost.Handler = wasmhost.Handler(1)
   let bare: wasmhost.Preopen = Preopen("w/\u{0}/")
   println(wasmhost.preopen_path(dir) + wasmhost.preopen_path(bare))
   let _ = g
+  let _ = h
   ()
 }

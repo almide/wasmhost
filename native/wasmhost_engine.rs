@@ -9,9 +9,10 @@
 //
 // Adapted from crates/almide-rt-core/src/wasmhost_core.rs and the files it
 // includes, of almide/almide at 678184cf97 (the branch
-// archive/wasmhost-in-stdlib), without the served component. The files in
-// wasmhost_engine/ are `include!`d into this module, as they were into
-// wasmhost_core.rs, and share its imports:
+// archive/wasmhost-in-stdlib), without its served component, which
+// handler.rs serves anew: one request at a time, handed in by the program's
+// own server. The files in wasmhost_engine/ are `include!`d into this
+// module, as they were into wasmhost_core.rs, and share its imports:
 //
 // - binds.rs     a guest's binds, made where the program says (#5197)
 // - net.rs       its name lookups and outgoing wasi:http requests (#5136)
@@ -21,14 +22,15 @@
 // - kept_load.rs the one `unsafe` line: loading such code
 // - usage.rs     what a run used: its thread's CPU time, its peak memory
 // - tls_offer.rs the TLS offer of Almide's `http` client, for a request sent
+// - handler.rs   a wasi:http handler, one request at a time
 //
 // A run with a network asks questions (a socket use, a name, an outgoing
 // request, what became of one sent on); each waits until the program, on its
 // own thread, takes it with `step` and gives its answer with the next
 // `step`. A run start_with starts runs on a thread of its own meanwhile. A
-// run invoke_with starts is a future `step` polls on the program's thread
-// until it asks or ends, so its questions cross no thread. Nothing here
-// calls back into Almide.
+// run invoke_with or handle starts is a future `step` polls on the program's
+// thread until it asks or ends, so its questions cross no thread. Nothing
+// here calls back into Almide.
 //
 // Each call answers one frame of cells (each an i64 LE length and that many
 // bytes): kind, number, text, stdout, stderr. src/mod.almd reads it. A frame
@@ -41,7 +43,9 @@
 // prepared guest may have is in use, 5 could not start (text: why),
 // 6 prepared (number: its handle), 7 does not fit a pool (text: why),
 // 8 started (number: the run's handle), 9 a question (number: its kind;
-// stdout: the question, as frame.rs writes it).
+// stdout: the question, as frame.rs writes it), 10 a handler's response
+// (number: its status; after what the run used, the header names, the header
+// values and the body).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -74,6 +78,7 @@ const READY: i64 = 6;
 const DOES_NOT_FIT: i64 = 7;
 const STARTED: i64 = 8;
 const ASKED: i64 = 9;
+const RESPONDED: i64 = 10;
 
 fn frame(kind: i64, number: i64, text: &str, out: &[u8], err: &[u8]) -> Vec<u8> {
     let mut f = Vec::new();
@@ -345,13 +350,15 @@ enum Message {
     Done(Reached, Used),
 }
 
-/// The guest's side of the channel to the program.
+/// The guest's side of the channel to the program. Its clones share one
+/// channel, which a reused instance's questions are moved to for each
+/// request it serves.
 #[derive(Clone)]
-struct Asker(tokio::sync::mpsc::UnboundedSender<Message>);
+struct Asker(Arc<Mutex<tokio::sync::mpsc::UnboundedSender<Message>>>);
 
 impl Asker {
     fn new(to: tokio::sync::mpsc::UnboundedSender<Message>) -> Asker {
-        Asker(to)
+        Asker(Arc::new(Mutex::new(to)))
     }
 
     /// Puts the question to the program; the answer arrives on the receiver.
@@ -359,8 +366,13 @@ impl Asker {
     /// dropped, and every asker below takes that as a refusal.
     fn ask(&self, call: Call) -> tokio::sync::oneshot::Receiver<Answer> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = self.0.send(Message::Ask(call, tx));
+        let _ = held(&self.0).send(Message::Ask(call, tx));
         rx
+    }
+
+    /// Asks what is asked from now on of the program on `to`.
+    fn reroute(&self, to: tokio::sync::mpsc::UnboundedSender<Message>) {
+        *held(&self.0) = to;
     }
 }
 
@@ -832,7 +844,7 @@ struct StartedRun {
     capture: Option<Capture>,
 }
 
-/// A run started by `invoke_with` and not yet ended: the guest's
+/// A run started by `invoke_with` or `handle` and not yet ended: the guest's
 /// future, polled by `step` on the thread that calls it until the guest asks
 /// a question or ends. Between steps nothing of the guest runs; what the
 /// runtime's own threads carry for it (a request sent on, say) goes on.
@@ -862,8 +874,8 @@ enum Said {
     Ended(Vec<u8>),
 }
 
-/// The started runs of this process, by the handle `start_with` or
-/// `invoke_with` gave.
+/// The started runs of this process, by the handle `start_with`,
+/// `invoke_with` or `handle` gave.
 static STARTED_RUNS: LazyLock<Mutex<HashMap<i64, Arc<Mutex<Stepped>>>>> = LazyLock::new(Default::default);
 static NEXT_RUN: AtomicI64 = AtomicI64::new(1);
 
@@ -1153,31 +1165,154 @@ pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: 
     register_run(Steps::Polled(PolledRun { future, rx, _tx: tx, usage }))
 }
 
+include!("wasmhost_engine/handler.rs");
+
+/// Compiles and links the wasi:http handler component `wasm` once, to serve
+/// requests under these settings by `handle`, at most `slots` at a time (0:
+/// as many as the pool holds). Its instances come from the pool when it
+/// compiles for one, and are allocated one by one when it does not. With
+/// `reuse`, an instance of a WASI 0.3 handler whose output is not captured
+/// serves one request after another; any other is made for one request.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_handler(
+    wasm: &[u8],
+    digest: &str,
+    args: &[String],
+    env_names: &[String],
+    env_values: &[String],
+    capture: i64,
+    dir_hosts: &[String],
+    dir_guests: &[String],
+    dir_readonly: &[bool],
+    memory_bytes: i64,
+    fuel: i64,
+    timeout_ms: i64,
+    compiled_dir: &str,
+    compiled_readonly: bool,
+    workdir: &str,
+    slots: i64,
+    reuse: bool,
+) -> Vec<u8> {
+    let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly, workdir);
+    let link = |pooled: bool| {
+        let ceilings = Ceilings::of(&settings, pooled);
+        let engine = shared_engine(ceilings)?;
+        let code = compiled(ceilings, &engine, wasm, digest, settings.keep.as_ref())?;
+        Ok::<_, String>((link_handler(&engine, &code)?, engine))
+    };
+    let (pre, engine) = match link(true).or_else(|_| link(false)) {
+        Ok(linked) => linked,
+        Err(why) => return not_started(why),
+    };
+    // Every directory is opened once now, so one that cannot be is refused
+    // here and not at the first request.
+    if let Err(why) = wasi_builder(&settings, Input::Closed, None, None, false) {
+        return not_started(why);
+    }
+    let reuse = reuse && settings.capture == 0 && matches!(pre, wasmtime_wasi_http::handler::ProxyPre::P3(_));
+    let slots = usize::try_from(slots).ok().filter(|slots| *slots > 0).unwrap_or(usize::MAX);
+    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let handler = Arc::new(Handler { engine, pre, settings, slots, used: AtomicUsize::new(0), reuse, idle: Mutex::default() });
+    HANDLERS.write().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(handle, handler);
+    frame(READY, handle, "", &[], &[])
+}
+
+/// Starts one request through the handler prepared as `handle`, in an
+/// instance that waited for it or a fresh one, with a network as
+/// `invoke_with` gives one. The frame is the run's handle, for `step`, which
+/// polls it on the calling thread; its last step answers the response (kind
+/// 10) or how the run ended without one.
+#[allow(clippy::too_many_arguments)]
+pub fn handle(
+    handle: i64,
+    method: &str,
+    authority: &str,
+    target: &str,
+    header_names: &[String],
+    header_values: &[String],
+    body: &[u8],
+    sockets: bool,
+    lookups: bool,
+) -> Vec<u8> {
+    let Some(found) = handler(handle) else { return not_started("no handler is prepared under this handle, or it was stopped".to_string()) };
+    let request = match served_request(method, authority, target, header_names, header_values, body) {
+        Ok(request) => request,
+        Err(why) => return not_started(why),
+    };
+    let Some(slot) = Slot::take(found) else { return frame(POOL_FULL, 0, "", &[], &[]) };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let net = (sockets, lookups);
+    let (instance, capture) = match slot.0.waiting(net) {
+        Some(live) => {
+            live.asker.reroute(tx.clone());
+            (Instance::Waited(live), None)
+        }
+        None => {
+            let capture = capture_of(&slot.0.settings);
+            let asker = Asker::new(tx.clone());
+            match given(&slot.0.settings, Input::Closed, capture.as_ref(), Some(net), Some(asker.clone())) {
+                Ok(given) => (Instance::Made(given, asker), capture),
+                Err(why) => return not_started(why),
+            }
+        }
+    };
+    let usage = Usage::polled();
+    let measured = usage.clone();
+    let deadline = Deadline::arm(slot.0.settings.timeout_ms);
+    let future = Box::pin(async move {
+        let (served, live) = serve_one(&slot.0, instance, net, request, deadline, &measured).await;
+        let used = measured.used();
+        if let Some(live) = live {
+            slot.0.wait(live);
+        }
+        served_frame(served, capture.as_ref(), used)
+    });
+    register_run(Steps::Polled(PolledRun { future, rx, _tx: tx, usage }))
+}
+
+/// Takes the handler prepared as `handle` away: no request starts through it
+/// again, and those started end as they would have. Its number is 1 when
+/// there was such a handler.
+pub fn stop_handler(handle: i64) -> Vec<u8> {
+    let removed = HANDLERS.write().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&handle);
+    NAMES.write().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(kind, _), named| !(*kind == NAMED_HANDLER && *named == handle));
+    frame(EXITED, i64::from(removed.is_some()), "", &[], &[])
+}
+
 // ── Names, for the threads that did not prepare ────────────────────────────
 
 const NAMED_GUEST: i64 = 0;
+const NAMED_HANDLER: i64 = 1;
 
-/// The prepared guests (kind 0) the program named, so that a thread it did
-/// not hand them to (an http app's, which reads no local of main) finds them.
+/// The prepared guests (kind 0) and handlers (kind 1) the program named, so
+/// that a thread it did not hand them to (an http app's, which reads no
+/// local of main) finds them.
 static NAMES: LazyLock<RwLock<HashMap<(i64, String), i64>>> = LazyLock::new(Default::default);
 
-/// Names the prepared guest `handle` (kind 0) `name`, in place of whatever
-/// had that name. Its number is 0 when there is no such one.
+/// Names the prepared guest or handler `handle` (by `kind`) `name`, in place
+/// of whatever had that name. Its number is 0 when there is no such one.
 pub fn name(kind: i64, name: &str, handle: i64) -> Vec<u8> {
-    let found = kind == NAMED_GUEST && prepared(handle).is_some();
+    let found = match kind {
+        NAMED_GUEST => prepared(handle).is_some(),
+        _ => handler(handle).is_some(),
+    };
     if found {
         NAMES.write().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((kind, name.to_string()), handle);
     }
     frame(READY, i64::from(found), "", &[], &[])
 }
 
-/// The prepared guest (kind 0) named `name`: its handle, and the working
-/// directory it was prepared with; 0 for none.
+/// The prepared guest or handler (by `kind`) named `name`: its handle, and
+/// for a guest the working directory it was prepared with; 0 for none.
 pub fn named(kind: i64, name: &str) -> Vec<u8> {
     let handle = NAMES.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(kind, name.to_string())).copied();
-    let found = handle.filter(|_| kind == NAMED_GUEST).and_then(|handle| Some((handle, prepared(handle)?.settings.workdir.clone())));
-    match found {
-        Some((handle, workdir)) => frame(READY, handle, &workdir, &[], &[]),
-        None => frame(READY, 0, "", &[], &[]),
+    let workdir = match (kind, handle) {
+        (NAMED_GUEST, Some(handle)) => prepared(handle).map(|guest| guest.settings.workdir.clone()),
+        (_, Some(handle)) => handler(handle).map(|_| String::new()),
+        _ => None,
+    };
+    match (handle, workdir) {
+        (Some(handle), Some(workdir)) => frame(READY, handle, &workdir, &[], &[]),
+        _ => frame(READY, 0, "", &[], &[]),
     }
 }

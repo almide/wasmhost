@@ -6,8 +6,9 @@ Run a WebAssembly guest from an Almide program, on
 the network the program decides.
 
 A guest is a WASI command: a core module that exports `_start` (WASI 0.1),
-or a component that exports `wasi:cli/run` (WASI 0.2 or 0.3). Version 0.1 is
-for the native target only.
+or a component that exports `wasi:cli/run` (WASI 0.2 or 0.3). A `wasi:http`
+handler component is served one request at a time, the request handed in by
+the program's own server (below). wasmhost is for the native target only.
 
 ```almide
 import wasmhost
@@ -75,8 +76,8 @@ type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool 
   not counted, nor what the host does for the guest on other threads (a
   request `run_with` sends on, say). `run` and `invoke` run the guest on the
   calling thread; `run_with` on a thread of its own, for this. `invoke_with`
-  runs it on the calling thread between the policy's answers, and counts
-  only that: the policy's own time is not the guest's.
+  and `handle` run it on the calling thread between the policy's answers,
+  and count only that: the policy's own time is not the guest's.
 - `memory_peak_bytes`: the most linear memory the guest held at once, in
   bytes: what its memories were granted, summed, which is their peak, since a
   linear memory never shrinks. Tables, stacks and what the host holds are not
@@ -160,10 +161,69 @@ nothing crosses a thread, so a question costs what the policy does. Its slot
 is held until it ends, the time its policy takes included, and its deadline
 counts that time too.
 
+## Serving a wasi:http handler
+
+The program's own server takes the connection and reads the request (Almide's
+`http.serve_keep_alive`, say); wasmhost runs the handler for it.
+
+```almide
+let POLICY = wasmhost.GuestPolicy { ... }   // a top-level let: an app reads no local of main (E095)
+
+effect fn app(req: HttpRequest) -> HttpResponse = match wasmhost.handler_named("web")! {
+  some(h) => {
+    let request = wasmhost.HandlerRequest { method: http.method(req), target: http.path(req), headers: http.headers(req), body: http.body_bytes(req) }
+    match wasmhost.handle(h, request, POLICY)! {
+      Responded(served) => http.response(served.response.status, served.response.body),
+      NoResponse(run) => http.response(502, "the handler gave no response"),
+      HandlerBusy => http.response(503, "busy"),
+    }
+  },
+  none => http.response(503, "not ready"),
+}
+
+effect fn main() -> Unit = {
+  let h = wasmhost.prepare_handler(fs.read_bytes("web.wasm")!, wasmhost.GuestCommand { timeout_ms: 5000 }, 64, true)!
+  wasmhost.name_handler(h, "web")!
+  http.serve_keep_alive(8080, (req) => app(req)!, { ...http.serve_limits(), host: "127.0.0.1" }, 5000)!
+}
+```
+
+- `prepare_handler(wasm, command, slots, reuse)` compiles and links a
+  component that exports `wasi:http/handler` (WASI 0.3) or
+  `wasi:http/incoming-handler` (0.2) once, from the pool when it fits one and
+  instance by instance when it does not. At most `slots` requests are in it
+  at once (`0`: as many as the pool holds); past that `handle` answers
+  `HandlerBusy`. Its command is a guest's: arguments, environment,
+  directories, limits, kept code; a handler has no stdin.
+- `handle(handler, request, policy)` runs one request on the calling thread
+  and reads the response whole. Each question the handler's network asks
+  (its own outgoing requests, sockets, names) is answered by `policy` there,
+  as for `invoke_with`. The command's deadline, fuel and memory ceiling hold
+  for each request. The answer is `Responded(GuestServed)` (the response,
+  what the guest wrote when the command captured it, what the request used),
+  `NoResponse(GuestRun)` when the run ended without one (a trap, its deadline,
+  its fuel), or `HandlerBusy`.
+- The request's URL is `http://` and its authority: `HandlerRequest.authority`
+  when given, else its `Host` header, else `localhost`; a `Host` header is
+  added when there is none.
+- **Instances.** Without `reuse`, every request has a fresh instance. With
+  it, an instance of a 0.3 handler serves one request after another, as
+  `wasmtime serve`'s do, one request at a time: what a request leaves in it
+  the next one sees, and each request's questions are asked of that request's
+  policy. An instance whose request did not end with a whole response is
+  dropped. A 0.2 handler, and one whose command captures its output, always
+  has a fresh instance.
+- `stop_handler(handler)` stops it: a later `handle` is `err`, and requests
+  already in it end as they would have.
+- The response's headers are the handler's, and the program decides what it
+  passes on. Almide's `http` writes `Content-Type` from the body's type
+  only, so the handler's own reaches a caller through `http.typed` and a
+  literal type, or not at all.
+
 An http app runs in several instances and reads no local of `main` (E095), so
-a prepared guest it invokes is found by a name: `name_guest(guest, name)`
-names it, and `guest_named(name)` finds it on any thread. A name given again
-moves to the new guest.
+a prepared guest or handler is found by a name: `name_guest(guest, name)` and
+`guest_named(name)`, `name_handler(handler, name)` and `handler_named(name)`.
+A name given again moves to the new one; a stopped handler loses its name.
 
 ## Compiled code kept on disk
 
@@ -233,6 +293,17 @@ effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String]
 effect fn invoke_with(g: Guest, call: GuestCall, policy: GuestPolicy) -> Result[GuestInvoked, String]
 effect fn name_guest(g: Guest, name: String) -> Unit
 effect fn guest_named(name: String) -> Guest?
+
+mod type Handler
+type HandlerRequest = { method: String, target: String, headers: List[(String, String)] = [], body: Bytes, authority: String = "" }
+type GuestServed = { response: GuestResponse, stdout: Bytes, stderr: Bytes, usage: GuestUsage }
+type GuestHandled = | Responded(GuestServed) | NoResponse(GuestRun) | HandlerBusy
+
+effect fn prepare_handler(wasm: Bytes, c: GuestCommand, slots: Int, reuse: Bool) -> Result[Handler, String]
+effect fn handle(h: Handler, request: HandlerRequest, policy: GuestPolicy) -> Result[GuestHandled, String]
+effect fn stop_handler(h: Handler) -> Unit
+effect fn name_handler(h: Handler, name: String) -> Unit
+effect fn handler_named(name: String) -> Handler?
 ```
 
 `run` and `run_with` are `ok` for every ending, a trap included. They are
@@ -248,7 +319,10 @@ with the stdin and the extra environment of that call, and no network. At
 most `slots` run at once (`0`: as many as the pool holds); past that `invoke`
 answers `PoolFull` and runs nothing. A guest the pool cannot hold (a 64-bit
 memory, say) is `DoesNotFit`, and can still be run with `run`. Only `prepare`
-makes a `Guest`.
+makes a `Guest`, and only `prepare_handler` a `Handler`.
+
+`handle` is `err` when the request cannot start: the handler was stopped, or
+its method, target (a path, starting with `/`) or a header is not one.
 
 ## Using it
 
@@ -259,11 +333,12 @@ guest or keep compiled code in (`FS.read`, and `FS.write` for
 `preopen_write`, with their places), the requests a policy forwards
 (`Net.fetch`; the policy gives the addresses, so no place is named), and the
 program's stdout, which wasmhost flushes before a guest that shares it writes
-(`IO.stdout`):
+(`IO.stdout`). wasmhost listens on nothing: a program that serves a handler
+grants `Net.listen` to itself, for its own server.
 
 ```toml
 [dependencies]
-wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.1.1" }
+wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.2.0" }
 
 [permissions]
 allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
@@ -279,14 +354,15 @@ net = []
 
 A program that uses only `run` drops `Net.fetch` and `net`, and one that keeps
 no compiled code drops `FS.write` and `cache`. CI checks a program granted
-this way (`ci/consumer/`), and one that tries to make a `Preopen` or a `Guest`
-itself, which the compiler refuses (`ci/forge/`).
+this way (`ci/consumer/`, which also serves a handler), and one that tries to
+make a `Preopen`, a `Guest` or a `Handler` itself, which the compiler refuses
+(`ci/forge/`).
 
 Running a guest is the `Wasm` capability: a guest reaches what its command
 and its policy open to it, so a program that runs one holds that much.
-`run_with` and `invoke_with` also hold `Net.fetch`, since wasmhost sends
-what the policy forwards. wasmhost's native fns declare these (`@category`),
-and the declarations take effect through the review record of its native code,
+`run_with`, `invoke_with` and `handle` also hold `Net.fetch`, since wasmhost
+sends what the policy forwards. wasmhost's native fns declare these
+(`@category`), and the declarations take effect through the review record of its native code,
 `review/native.toml` (ADR-0046 D3), which every build checks against the
 package: the hash of `native/**` and of `almide-native.lock`, each native
 fn's declaration, each direct crate, and the one `unsafe` line, the loader of
@@ -297,7 +373,7 @@ provenance from the standard-library module this package replaces.
 ## Testing
 
 ```sh
-for guest in fetch dial look; do
+for guest in fetch dial look web; do
   (cd spec/guests/net && almide build --target wasm "$guest.almd" -o "$guest.wasm")
 done
 (cd spec/guests/cwd && almide build --target wasm here.almd -o here.wasm)
@@ -310,29 +386,32 @@ almide test --locked spec/
 runs the Almide programs in `spec/guests/net/`, built to WASI 0.3 components
 as above, under policies, with `run_with` and `invoke_with`, against an HTTP
 server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`).
-`spec/wasmhost_test.almd` also runs a prepared guest 500 times and prints
-what a run took: not a benchmark, a floor far below it that catches a path a
-hundred times slower than it should be.
+`spec/serve_test.almd` serves `spec/guests/net/web.almd`, a `wasi:http`
+handler, with `handle`. Each of the two files with a prepared guest has a
+test that runs it 500 times and prints what a run took: not a benchmark, a
+floor far below it that catches a path a hundred times slower than it should
+be.
 
 ## Layout
 
 | | |
 |---|---|
 | `src/mod.almd` | the API, the checks of a command, `Preopen`, the digest, what an ending means, and how each of a guest's questions reads and is answered |
-| `native/wasmhost_engine.rs` | the wasmtime calls only: engines, compiling, linking WASI and `wasi:http`, a store under its limits, a run, a run with a network taken one question at a time, the pool |
-| `native/wasmhost_engine/` | included by it: `binds.rs`, `net.rs` (lookups, outgoing requests, sending), `replace.rs`, `frame.rs` (a question and its answer as bytes), `usage.rs` (what a run used), `kept.rs` and `kept_load.rs` (compiled code on disk), `tls_offer.rs` (Almide's `http` TLS offer, copied) |
+| `native/wasmhost_engine.rs` | the wasmtime calls only: engines, compiling, linking WASI and `wasi:http`, a store under its limits, a run, a run with a network taken one question at a time, the pool, a handler's requests |
+| `native/wasmhost_engine/` | included by it: `binds.rs`, `net.rs` (lookups, outgoing requests, sending), `replace.rs`, `frame.rs` (a question and its answer as bytes), `usage.rs` (what a run used), `kept.rs` and `kept_load.rs` (compiled code on disk), `tls_offer.rs` (Almide's `http` TLS offer, copied), `handler.rs` (a `wasi:http` handler, one request at a time) |
 | `spec/` | the tests above |
 | `review/` | `native.toml`, the review record; the rest is provenance from almide/almide's `docs/wasmhost-package/` |
-| `ci/` | a program granted as above, and one that tries to forge a `Preopen` and a `Guest` |
+| `ci/` | a program granted as above, and one that tries to forge a `Preopen`, a `Guest` and a `Handler` |
 
-The Almide side is 642 lines (`src/mod.almd`); the Rust side is 1,183
-(`native/wasmhost_engine.rs`) and 1,694 included from
-`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with eight entry
+The Almide side is 781 lines (`src/mod.almd`); the Rust side is 1,318
+(`native/wasmhost_engine.rs`) and 1,928 included from
+`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with eleven entry
 points (`run`, `start_with`, `step`, `prepare`, `invoke`, `invoke_with`,
-`name`, `named`) taking flat lists, numbers and bytes, and answering one byte
-frame that `src/mod.almd` reads. Nothing calls back into Almide: `run_with`
-and `invoke_with` take each question with `step` and hand its answer to the
-next. The Rust holds one `unsafe` line, `kept_load.rs`.
+`prepare_handler`, `handle`, `stop_handler`, `name`, `named`) taking flat
+lists, numbers and bytes, and answering one byte frame that `src/mod.almd`
+reads. Nothing calls back into Almide: `run_with`, `invoke_with` and
+`handle` take each question with `step` and hand its answer to the next.
+The Rust holds one `unsafe` line, `kept_load.rs`.
 
 ## License
 

@@ -109,6 +109,15 @@ struct Measured {
     ceiling: usize,
 }
 
+impl Measured {
+    /// Counts into `usage` from now on: a reused instance's next run, which
+    /// holds what the instance already grew to.
+    fn count_into(&mut self, usage: &Arc<Usage>) {
+        usage.memory.store(self.usage.memory.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.usage = usage.clone();
+    }
+}
+
 impl ResourceLimiter for Measured {
     fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
         let allowed = self.inner.memory_growing(current, desired, maximum)?;

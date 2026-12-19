@@ -5,7 +5,7 @@
 # makes the wasmtime calls a decision needs.
 [package]
 name = "wasmhost"
-version = "0.1.1"
+version = "0.2.0"
 
 # The wasmtime the archived stdlib module was written against (51.0.1, the
 # same features), the WASI it links a guest to, and wasi:http. The rest are
@@ -15,7 +15,9 @@ version = "0.1.1"
 # same TLS offer (native/wasmhost_engine/tls_offer.rs), for a request the
 # program sends on; sha2 for the name compiled code is kept under, and
 # rustix for the user a kept file must belong to and the CPU time of the
-# thread that ran a guest. wasmtime-wasi-http is taken without
+# thread that ran a guest; futures-channel for the oneshot channel
+# wasmtime-wasi-http's handler answers a served request's response on.
+# wasmtime-wasi-http is taken without
 # `default-send-request`: a guest's request leaves only as the program says,
 # to the addresses it gives.
 [native-deps]
@@ -31,6 +33,7 @@ rustls = { version = "0.23.43", default-features = false, features = ["ring", "l
 webpki-roots = "0.26"
 sha2 = "0.10"
 rustix = { version = "1.1", features = ["process", "time"] }
+futures-channel = "0.3"
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 
 # What the package's code reaches: the directories a Preopen judges (FS.read,
@@ -49,8 +52,8 @@ net = []
 
 # The tests also start the echo server spec/network_test.almd sends to
 # (spec/guests/server.py), a process that waits for a policy (sleep), and one
-# that opens a kept file to others (chmod); they run a prepared guest from
-# several threads at once (Fan) and time many runs (Time).
+# that opens a kept file to others (chmod); they run prepared guests and a
+# handler from several threads at once (Fan) and time many runs (Time).
 [permissions.test]
 allow = ["Proc", "Fan", "Time"]
 proc = ["python3", "sleep", "chmod"]

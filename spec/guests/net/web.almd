@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// A wasi:http handler. A request to /fetch sends a GET to the URL in its
+// x-target header and answers "<status> <body>" of what came back; any other
+// request is answered 200 with "<method> <target> <body>" and an x-seen
+// header that repeats its x-in header.
+import http
+
+effect fn handle(req: HttpRequest) -> HttpResponse = {
+  if http.path(req) == "/fetch" then {
+    let target = http.header(req, "x-target") ?? ""
+    match http.send(http.new_request("GET", target, "", [])) {
+      ok(resp) => http.response(200, "${http.status(resp)} ${http.body(resp)}"),
+      err(why) => http.response(502, "not fetched: ${why}"),
+    }
+  } else {
+    let seen = http.header(req, "x-in") ?? "-"
+    http.with_headers(200, "${http.method(req)} ${http.path(req)} ${http.body(req)}", [("x-seen", seen)])
+  }
+}
+
+effect fn main() -> Unit = http.serve(8080, handle)!

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// wasmhost.prepare_handler and handle: a wasi:http handler component served
+// one request at a time, each in a fresh instance, its outgoing requests
+// answered by the policy on this thread. The handler is
+// spec/guests/net/web.almd, built to a WASI 0.3 component before the tests
+// run (CI does it; see the README):
+//   /fetch     GETs the URL in its x-target header, answers "<status> <body>"
+//              of what came back (502 "not fetched: ..." when it failed)
+//   any other  answers 200 "<method> <target> <body>", with an x-seen header
+//              that repeats the request's x-in header
+// The far end of a request sent on is spec/guests/server.py on 127.0.0.1.
+import fs
+import process
+import self as wasmhost
+
+effect fn guest(name: String) -> Bytes = {
+  let file = "spec/guests/net/${name}.wasm"
+  guard fs.exists(file) else err("${file} is not built: build spec/guests/net/*.almd with `almide build --target wasm` first")
+  fs.read_bytes(file)!
+}
+
+effect fn server() -> (process.ProcessChild, Int) = {
+  let child = process.start(process.ProcessCommand { cmd: "python3", args: ["spec/guests/server.py"] })!
+  var out = ""
+  while not string.contains(out, "\n") {
+    out = out + process.read_new_stdout(child)!
+  }
+  (child, int.parse(string.trim(out)) ?? 0)
+}
+
+effect fn no_socket(used: String, address: String, port: Int) -> wasmhost.GuestSocket = Deny
+
+effect fn no_lookup(name: String) -> List[String]? = none
+
+effect fn no_request(r: wasmhost.GuestRequest) -> wasmhost.GuestReply = Refuse
+
+effect fn nothing_sent(r: wasmhost.GuestRequest, s: wasmhost.GuestSent) -> Unit = ()
+
+let CLOSED = wasmhost.GuestPolicy { sockets: false, lookups: false, socket: no_socket, lookup: no_lookup, request: no_request, sent: nothing_sent }
+
+effect fn web(c: wasmhost.GuestCommand, slots: Int) -> wasmhost.Handler = wasmhost.prepare_handler(guest("web")!, c, slots, false)!
+
+effect fn reused(c: wasmhost.GuestCommand, slots: Int) -> wasmhost.Handler = wasmhost.prepare_handler(guest("web")!, c, slots, true)!
+
+fn get(target: String, headers: List[(String, String)]) -> wasmhost.HandlerRequest =
+  wasmhost.HandlerRequest { method: "GET", target: target, headers: headers, body: bytes.new() }
+
+fn header(r: wasmhost.GuestResponse, name: String) -> String =
+  (list.find(r.headers, (h) => h.0 == name) |> option.map((h) => h.1)) ?? "-"
+
+/// The response, as "<status> <body>" with the named header after it when it has one.
+fn told(handled: wasmhost.GuestHandled, name: String) -> String = match handled {
+  Responded(served) => {
+    let body = bytes.to_string_lossy(served.response.body)
+    let extra = header(served.response, name)
+    if extra == "-" then "${int.to_string(served.response.status)} ${body}" else "${int.to_string(served.response.status)} ${body} [${extra}]"
+  },
+  NoResponse(run) => match run.ended {
+    Exited(code) => "no response: exited ${int.to_string(code)}",
+    PastDeadline => "no response: past its deadline",
+    OutOfFuel => "no response: out of fuel",
+    Trapped(why) => "no response: trapped",
+  },
+  HandlerBusy => "busy",
+}
+
+test "a handler answers each request in a fresh instance, its method, target, headers and body as given" {
+  let h = web(wasmhost.GuestCommand {}, 0)!
+  let posted = wasmhost.handle(h, wasmhost.HandlerRequest { method: "POST", target: "/echo?x=1", headers: [("x-in", "one")], body: bytes.from_string("hi") }, CLOSED)!
+  assert_eq(told(posted, "x-seen"), "200 POST /echo?x=1 hi [one]")
+  let again = wasmhost.handle(h, get("/again", [("Host", "example.test:8080")]), CLOSED)!
+  assert_eq(told(again, "x-seen"), "200 GET /again ")
+}
+
+test "a handler's outgoing request is asked of the policy on this thread" {
+  let h = web(wasmhost.GuestCommand {}, 0)!
+  var asked: List[String] = []
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    asked = asked + ["${r.method} ${r.host}${r.path}"]
+    Answer(wasmhost.GuestResponse { status: 203, headers: [], body: bytes.from_string("from the policy") })
+  }
+  let answered = wasmhost.handle(h, get("/fetch", [("x-target", "http://answer.test/x")]), { ...CLOSED, request: request })!
+  assert_eq(told(answered, ""), "200 203 from the policy")
+  assert_eq(asked, ["GET answer.test/x"])
+  // Refused by a closed policy: the handler is told so, and says it.
+  let refused = wasmhost.handle(h, get("/fetch", [("x-target", "http://answer.test/x")]), CLOSED)!
+  assert(string.starts_with(told(refused, ""), "502 not fetched"))
+}
+
+test "a request the policy forwards is sent on to the addresses it gives" {
+  let (child, port) = server()!
+  let h = web(wasmhost.GuestCommand {}, 0)!
+  var sent: List[String] = []
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => Forward(wasmhost.GuestForward { addresses: ["127.0.0.1"], headers: r.headers + [("x-secret", "S")] })
+  let noted: effect (wasmhost.GuestRequest, wasmhost.GuestSent) -> Unit = (r, s) => match s {
+    Received(got) => { sent = sent + ["${int.to_string(got.status)} from ${got.address}"] },
+    NotSent(why) => { sent = sent + ["not sent: ${why}"] },
+  }
+  let handled = wasmhost.handle(h, get("/fetch", [("x-target", "http://server.test:${int.to_string(port)}/")]), { ...CLOSED, request: request, sent: noted })!
+  let _ = process.stop(child, 100)
+  assert_eq(told(handled, ""), "200 200 echo  secret=S guest=-")
+  assert_eq(sent, ["200 from 127.0.0.1"])
+}
+
+test "an instance that serves one request after another asks each request's questions of that request's policy" {
+  let h = reused(wasmhost.GuestCommand {}, 0)!
+  for name in ["first", "second", "third"] {
+    var asked: List[String] = []
+    let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+      asked = asked + [r.host]
+      Answer(wasmhost.GuestResponse { status: 200, headers: [], body: bytes.from_string(name) })
+    }
+    let handled = wasmhost.handle(h, get("/fetch", [("x-target", "http://${name}.test/")]), { ...CLOSED, request: request })!
+    assert_eq(told(handled, ""), "200 200 ${name}")
+    assert_eq(asked, ["${name}.test"])
+  }
+  // One that ran past its deadline is not served from again; the next request has a fresh one.
+  let timed = reused(wasmhost.GuestCommand { timeout_ms: 300 }, 0)!
+  let slow: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    let _ = process.exec("sleep", ["1"])
+    Refuse
+  }
+  assert_eq(told(wasmhost.handle(timed, get("/fetch", [("x-target", "http://slow.test/")]), { ...CLOSED, request: slow })!, ""), "no response: past its deadline")
+  assert_eq(told(wasmhost.handle(timed, get("/next", []), CLOSED)!, ""), "200 GET /next ")
+}
+
+test "a request past its deadline ends without a response, and the handler serves the next" {
+  let h = web(wasmhost.GuestCommand { timeout_ms: 300 }, 0)!
+  let slow: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    let _ = process.exec("sleep", ["1"])
+    Refuse
+  }
+  let late = wasmhost.handle(h, get("/fetch", [("x-target", "http://answer.test/")]), { ...CLOSED, request: slow })!
+  assert_eq(told(late, ""), "no response: past its deadline")
+  assert_eq(told(wasmhost.handle(h, get("/next", []), CLOSED)!, ""), "200 GET /next ")
+}
+
+test "a handler's slots are held while its policy answers, and a stopped handler takes no request" {
+  let h = web(wasmhost.GuestCommand {}, 1)!
+  var inner = "not asked"
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    inner = told(wasmhost.handle(h, get("/inner", []), CLOSED)!, "")
+    // Stopped while this request is in flight: it still ends as it would have.
+    wasmhost.stop_handler(h)!
+    Answer(wasmhost.GuestResponse { status: 200, headers: [], body: bytes.from_string("late") })
+  }
+  let outer = wasmhost.handle(h, get("/fetch", [("x-target", "http://answer.test/")]), { ...CLOSED, request: request })!
+  assert_eq(inner, "busy")
+  assert_eq(told(outer, ""), "200 200 late")
+  assert(result.is_err(wasmhost.handle(h, get("/after", []), CLOSED)))
+}
+
+test "only a wasi:http handler component is prepared, and a request must be one" {
+  assert(result.is_err(wasmhost.prepare_handler(guest("fetch")!, wasmhost.GuestCommand {}, 0, false)))
+  assert(result.is_err(wasmhost.prepare_handler(bytes.from_string("not wasm"), wasmhost.GuestCommand {}, 0, false)))
+  assert(result.is_err(wasmhost.prepare_handler(guest("web")!, wasmhost.GuestCommand { stdin: some(bytes.new()) }, 0, false)))
+  assert(result.is_err(wasmhost.prepare_handler(guest("web")!, wasmhost.GuestCommand {}, -1, false)))
+  let h = web(wasmhost.GuestCommand {}, 0)!
+  assert(result.is_err(wasmhost.handle(h, get("no-slash", []), CLOSED)))
+  assert(result.is_err(wasmhost.handle(h, { ...get("/", []), method: "" }, CLOSED)))
+  assert(result.is_err(wasmhost.handle(h, { ...get("/", []), method: "NOT A METHOD" }, CLOSED)))
+}
+
+test "requests handed in from several threads at once are each served, by fresh and by reused instances" {
+  for reuse in [false, true] {
+    let h = wasmhost.prepare_handler(guest("web")!, wasmhost.GuestCommand {}, 0, reuse)!
+    let n = 64
+    let got = fan.map(list.range(0, n), (i) => {
+      let handled = wasmhost.handle(h, wasmhost.HandlerRequest { method: "POST", target: "/t${int.to_string(i)}", body: bytes.from_string("b${int.to_string(i)}") }, CLOSED)!
+      ok(told(handled, ""))
+    })!
+    assert_eq(got, list.range(0, n) |> list.map((i) => "200 POST /t${int.to_string(i)} b${int.to_string(i)}"))
+  }
+}
+
+// Not a benchmark: a floor far below what a request takes, so that serving
+// that compiled, linked or started a thread for each request would still
+// pass, and one a hundred times slower than it should be would not.
+test "a handler serves many requests quickly, with fresh instances and with reused ones" {
+  for reuse in [false, true] {
+    let h = wasmhost.prepare_handler(guest("web")!, wasmhost.GuestCommand {}, 0, reuse)!
+    let requests = 500
+    let start = datetime.monotonic_ns()
+    for _ in 0..<requests {
+      let handled = wasmhost.handle(h, wasmhost.HandlerRequest { method: "POST", target: "/n", body: bytes.from_string("abc") }, CLOSED)!
+      assert_eq(told(handled, ""), "200 POST /n abc")
+    }
+    let each = (datetime.monotonic_ns() - start) / requests
+    println("handle (reuse ${if reuse then "on" else "off"}): ${int.to_string(each / 1000)} us a request")
+    assert(each < 10000000)
+  }
+}

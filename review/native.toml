@@ -12,24 +12,30 @@
 #   (almide/almide 678184cf97, reviewed there) without the served
 #   component, with the program's answers taken by `step` instead of called
 #   back, and the TLS offer copied verbatim; the crates are the ones that
-#   engine was built with. Its one `unsafe` is the code loader, with the
-#   owner's ruling of 2026-12-10 (runtime-unsafe-allowlist.toml);
-#   invoke_with adds none.
-# - contained: run, prepare, invoke, name and named reach only what Wasm
-#   covers: a guest reaches what its command opens to it (its arguments,
-#   its environment, its stdin, this process's stdout and stderr, the
-#   directories of its Preopens, and the directory of compiled_dir, a
-#   Preopen too, which the engine reads and writes kept code in).
-#   start_with, invoke_with and step add the program's network: the sockets
-#   and names its policy allows the guest (Wasm), and the requests its
-#   policy forwards, which the engine sends to the addresses the policy
-#   gives (Net.fetch). Nothing else is reached.
+#   engine was built with, and futures-channel, the oneshot channel
+#   wasmtime-wasi-http's handler answers a response on (a crate that engine
+#   already linked). handler.rs serves a wasi:http handler through
+#   wasmtime-wasi-http's own handler::Prepared, one request at a time, the
+#   request handed in by the program. Its one `unsafe` is the code loader,
+#   with the owner's ruling of 2026-12-10 (runtime-unsafe-allowlist.toml);
+#   invoke_with and the handler add none.
+# - contained: run, prepare, invoke, prepare_handler, stop_handler, name and
+#   named reach only what Wasm covers: a guest reaches what its command opens
+#   to it (its arguments, its environment, its stdin, this process's stdout
+#   and stderr, the directories of its Preopens, and the directory of
+#   compiled_dir, a Preopen too, which the engine reads and writes kept code
+#   in), and a handler the request the program hands it. start_with,
+#   invoke_with, handle and step add the program's network: the sockets and
+#   names its policy allows the guest (Wasm), and the requests its policy
+#   forwards, which the engine sends to the addresses the policy gives
+#   (Net.fetch). Nothing listens: the program's own server takes a handler's
+#   connections. Nothing else is reached.
 #
 # The record is not signed yet: `--profile critical` admits it only once a
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:ZHNGXwZavY9VuRsZIfydnWhuHNkbrzXyRIBGdT84cdU="
+native_tree = "h1:MjmkFWiZrufUsrmYhU9Hf1czXE6n+6nyGo1NQvivCws="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
 
 [[fn]]
@@ -64,6 +70,21 @@ decl = "sha256:72bd3c3f133e2f611eb38c33a4e12aa6cd63292490df50a398994e6bd27c0abd"
 
 [[fn]]
 file = "src/mod.almd"
+name = "__engine_prepare_handler"
+decl = "sha256:16c826b27ff1b3cdc177abe8f199d50fe29eead378fe7f3f48c289ea458f9f04"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_handle"
+decl = "sha256:dc086b59cf8fe49d574f304a705d8c2293667f444398433c2a3404b521f1bc9f"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_stop_handler"
+decl = "sha256:7764eaf73314fff160e8575394670ada61d23960d3e10f0409ba38c2c60cb059"
+
+[[fn]]
+file = "src/mod.almd"
 name = "__engine_name"
 decl = "sha256:e8bb6f654f64549014bf6593b41c2a1f7eb07b9ee55d76a8fb3c12ee7d6dd0bb"
 
@@ -71,6 +92,13 @@ decl = "sha256:e8bb6f654f64549014bf6593b41c2a1f7eb07b9ee55d76a8fb3c12ee7d6dd0bb"
 file = "src/mod.almd"
 name = "__engine_named"
 decl = "sha256:f0500ead1f71777d44b346cdfbce9b0a795d438c26daf476b1396c4f2d3a275e"
+
+[[crate]]
+name = "futures-channel"
+version = "0.3.34"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
+features = []
+default_features = true
 
 [[crate]]
 name = "http"
