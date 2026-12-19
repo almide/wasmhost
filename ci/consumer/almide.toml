@@ -7,8 +7,8 @@ version = "0.0.0"
 wasmhost = { path = "../.." }
 
 [permissions]
-allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
-fs = { read = ["guest.wasm", "data"], write = ["cache"] }
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Net.listen", "Wasm"]
+fs = { read = ["guest.wasm", "handler.wasm", "data"], write = ["cache"] }
 net = []
 native = ["wasmhost"]
 

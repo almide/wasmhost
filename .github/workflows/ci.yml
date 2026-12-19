@@ -62,17 +62,18 @@ jobs:
         run: almide build --target wasm here.almd -o here.wasm
       - name: Test
         run: almide test --locked spec/
-      - name: A program cannot make a Preopen or a Guest itself
+      - name: A program cannot make a Preopen, a Guest or a Handler itself
         working-directory: ci/forge
         run: |
           if almide check src/main.almd > "$RUNNER_TEMP/forge.txt" 2>&1; then
             cat "$RUNNER_TEMP/forge.txt"
-            echo "a Preopen or a Guest was made outside wasmhost"
+            echo "a Preopen, a Guest or a Handler was made outside wasmhost"
             exit 1
           fi
           cat "$RUNNER_TEMP/forge.txt"
           grep -q "undefined function 'wasmhost.Preopen'" "$RUNNER_TEMP/forge.txt"
           grep -q "undefined function 'wasmhost.Guest'" "$RUNNER_TEMP/forge.txt"
+          grep -q "undefined function 'wasmhost.Handler'" "$RUNNER_TEMP/forge.txt"
           grep -q "cannot construct opaque type 'Preopen' outside its defining module" "$RUNNER_TEMP/forge.txt"
       - name: A program granted as the README says checks
         working-directory: ci/consumer

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# A program that tries to make a Preopen and a Guest itself, from a string
-# and a number. CI expects `almide check` to refuse it: only preopen_read,
-# preopen_write and prepare make them.
+# A program that tries to make a Preopen, a Guest and a Handler itself, from
+# a string and numbers. CI expects `almide check` to refuse it: only
+# preopen_read, preopen_write, prepare and prepare_handler make them (and
+# guest_named and handler_named find one already made).
 [package]
 name = "forge"
 version = "0.0.0"

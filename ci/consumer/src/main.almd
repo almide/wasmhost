@@ -3,9 +3,11 @@
 // A program that depends on wasmhost, granted as the README says. CI checks
 // it, so the README's grant is one the toolchain takes. It runs a guest with
 // no network (run), then with the network its policy decides (run_with),
-// its compiled code kept in ./cache; and prepares it and invokes it with
-// that network (invoke_with).
+// its compiled code kept in ./cache; prepares it and invokes it with that
+// network (invoke_with); and then serves a wasi:http handler (handler.wasm)
+// on 127.0.0.1:8080, each request handed to it under the same policy.
 import fs
+import http
 import wasmhost
 
 effect fn socket(used: String, address: String, port: Int) -> wasmhost.GuestSocket = Deny
@@ -30,6 +32,19 @@ effect fn show(run: wasmhost.GuestRun) -> Unit = match run.ended {
 
 let POLICY = wasmhost.GuestPolicy { sockets: false, lookups: true, socket: socket, lookup: lookup, request: request, sent: sent }
 
+// The app reads no local of main (E095): the handler is found by its name.
+effect fn served(req: HttpRequest) -> HttpResponse = match wasmhost.handler_named("web")! {
+  some(h) => {
+    let request = wasmhost.HandlerRequest { method: http.method(req), target: http.path(req), headers: http.headers(req), body: http.body_bytes(req) }
+    match wasmhost.handle(h, request, POLICY)! {
+      Responded(s) => http.response(s.response.status, s.response.body),
+      NoResponse(_) => http.response(502, "the handler gave no response"),
+      HandlerBusy => http.response(503, "busy"),
+    }
+  },
+  none => http.response(503, "not ready"),
+}
+
 effect fn main() -> Unit = {
   let wasm = fs.read_bytes("guest.wasm")!
   let data = wasmhost.preopen_read("data", "/data")!
@@ -44,4 +59,8 @@ effect fn main() -> Unit = {
     },
     DoesNotFit(why) => println("not for the pool: ${why}"),
   }
+  let h = wasmhost.prepare_handler(fs.read_bytes("handler.wasm")!, wasmhost.GuestCommand { timeout_ms: 5000 }, 64, true)!
+  wasmhost.name_handler(h, "web")!
+  let limits = { ...http.serve_limits(), host: "127.0.0.1" }
+  http.serve_keep_alive(8080, (req) => served(req)!, limits, 5000)!
 }

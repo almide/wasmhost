@@ -12,6 +12,9 @@
 // uses, its name lookups and its outgoing wasi:http requests, each a
 // question this module takes from the run and answers with the policy's
 // functions, on the thread that started the run.
+// A wasi:http handler component is served the same way, one request at a
+// time (`prepare_handler`, `handle`), the request handed in by the program's
+// own server.
 //
 // Everything that decides is here: what each field means, whether the
 // settings are valid, the digest a compiled guest is found again by, what an
@@ -512,6 +515,129 @@ local fn guest_workdir(g: Guest) -> String = match g {
   Guest((_, workdir)) => workdir,
 }
 
+// ── A wasi:http handler, served one request at a time ──
+// The program's own server takes the connection and reads the request;
+// handle runs the handler for it. Who may call, which requests reach the
+// handler, and what a refusal says are the program's.
+
+/// A wasi:http handler component compiled and linked by prepare_handler, to serve requests by handle. Only prepare_handler makes one.
+mod type Handler = Int
+
+/// A request for a handler: its method, its target as the request line has it (the path and the query), its headers and its body. authority is the host and port of the URL the handler is told; left empty, it is the request's Host header, or localhost without one.
+type HandlerRequest = { method: String, target: String, headers: List[(String, String)] = [], body: Bytes, authority: String = "" }
+
+/// A response the handler gave, read whole: the response, what the guest wrote when the command captured it (empty otherwise), and what its run used.
+type GuestServed = { response: GuestResponse, stdout: Bytes, stderr: Bytes, usage: GuestUsage }
+
+/// What came of handing a request to a handler: its response; its run ended without one (a trap, its deadline, its fuel used up, an exit), as GuestRun says; or nothing was run because as many of its requests as there may be are in flight.
+type GuestHandled = | Responded(GuestServed) | NoResponse(GuestRun) | HandlerBusy
+
+/// Compiles and links the wasi:http handler component wasm once (it exports wasi:http/handler of WASI 0.3 or wasi:http/incoming-handler of 0.2), to serve requests under c by handle, at most slots at a time, 0 for as many as the pool holds; its instances come from the pool when the component fits one. With reuse, an instance of a 0.3 handler whose command does not capture its output serves one request after another, as wasmtime serve's do, and what a request leaves in it the next one sees; without it, and for any other handler, each request has a fresh instance. A handler has no stdin, so c gives none. err when wasm is no such component or cannot be linked.
+effect fn prepare_handler(wasm: Bytes, c: GuestCommand, slots: Int, reuse: Bool) -> Result[Handler, String] = {
+  check_guest("wasmhost.prepare_handler", wasm)!
+  check_command("wasmhost.prepare_handler", c)!
+  check_count("wasmhost.prepare_handler", "slots", slots)!
+  guard c.stdin == none and not c.inherit_stdin else err("wasmhost.prepare_handler: a handler has no stdin; its request comes with each call to handle")
+  let f = __engine_prepare_handler(
+    wasm,
+    hash.sha256_hex(wasm),
+    c.args,
+    names(env_of(c)),
+    values(env_of(c)),
+    c.capture,
+    dir_hosts(c.dirs),
+    dir_guests(c.dirs),
+    dir_readonly(c.dirs),
+    c.memory_bytes,
+    c.fuel,
+    c.timeout_ms,
+    compiled_host(c.compiled_dir),
+    compiled_readonly(c.compiled_dir),
+    c.workdir,
+    slots,
+    reuse,
+  )
+  let (kind, number, text, _, _) = frame_of(f)
+  if kind == 6 then ok(Handler(number)) else err("wasmhost.prepare_handler: ${text}")
+}
+
+/// Hands request to the handler h in a fresh instance, with the network policy decides, as invoke_with gives one: the handler runs on this thread, and each question its network asks is answered here by policy's functions, between its steps. Its command's deadline, fuel and memory hold for each request. err when the request cannot start: h was stopped, or the method, the target or a header is not one.
+effect fn handle(h: Handler, request: HandlerRequest, policy: GuestPolicy) -> Result[GuestHandled, String] = {
+  guard request.method != "" else err("wasmhost.handle: the request has no method")
+  guard string.starts_with(request.target, "/") else err("wasmhost.handle: the target ${request.target} is not a path; it starts with /")
+  let authority = authority_of(request)
+  let headers = if has_host(request.headers) then request.headers else request.headers + [("host", authority)]
+  // A handler that shares this program's stdout writes after it.
+  io.print("")
+  let started = __engine_handle(handler_handle(h), request.method, authority, request.target, names(headers), values(headers), request.body, policy.sockets, policy.lookups)
+  let (kind, handle, text, _, _) = frame_of(started)
+  if kind == 4 then ok(HandlerBusy)
+  else if kind != 8 then err("wasmhost.handle: ${text}")
+  else {
+    let f = answered(handle, policy)!
+    handled("wasmhost.handle", f)
+  }
+}
+
+/// Stops serving with h: a later handle of it is err, and the requests already handed to it end as they would have.
+effect fn stop_handler(h: Handler) -> Unit = {
+  let _ = __engine_stop_handler(handler_handle(h))
+  ()
+}
+
+/// Names the handler h name, in place of the handler that had the name, so that handler_named finds it on any thread of this program, an http app's included (an app reads no local of main, E095). A stopped handler loses its name.
+effect fn name_handler(h: Handler, name: String) -> Unit = {
+  let _ = __engine_name(1, name, handler_handle(h))
+  ()
+}
+
+/// The handler named name by name_handler, or none.
+effect fn handler_named(name: String) -> Handler? = {
+  let (_, number, _, _, _) = frame_of(__engine_named(1, name))
+  if number == 0 then none else some(Handler(number))
+}
+
+local fn handler_handle(h: Handler) -> Int = match h {
+  Handler(n) => n,
+}
+
+local fn has_host(headers: List[(String, String)]) -> Bool =
+  list.any(headers, (pair) => string.to_lower(pair.0) == "host")
+
+local fn host_header(headers: List[(String, String)]) -> String? =
+  list.find(headers, (pair) => string.to_lower(pair.0) == "host") |> option.map((pair) => pair.1)
+
+local fn authority_of(request: HandlerRequest) -> String =
+  if request.authority != "" then request.authority
+  else host_header(request.headers) ?? "localhost"
+
+// A request's end: kind 10 is its response, whose frame has after what the
+// run used the header names, the header values and the body; any other is
+// how the run ended without one.
+local fn handled(call: String, f: Bytes) -> Result[GuestHandled, String] = {
+  let (kind, status, _, written, warned) = frame_of(f)
+  if kind == 10 then {
+    var at = 0
+    for _ in 0..<8 {
+      let (_, next) = cell_at(f, at)
+      at = next
+    }
+    let (names, p1) = texts_at(f, at)
+    let (values, p2) = texts_at(f, p1)
+    let (body, _) = cell_at(f, p2)
+    ok(Responded(GuestServed {
+      response: GuestResponse { status: status, headers: list.zip(names, values), body: body },
+      stdout: written,
+      stderr: warned,
+      usage: usage_of(f),
+    }))
+  } else if kind == 4 then ok(HandlerBusy)
+  else {
+    let run = finished(call, f)!
+    ok(NoResponse(run))
+  }
+}
+
 // ── What the engine answers ──
 // One frame of cells, each an i64 LE length and that many bytes: the kind and
 // a number as eight-byte i64 LE cells, then a text, stdout and stderr, and
@@ -633,6 +759,18 @@ local fn __engine_invoke(handle: Int, stdin: Bytes, env_names: List[String], env
 @category("Wasm", "Net.fetch")
 @extern(rust, "wasmhost_engine", "invoke_with")
 local fn __engine_invoke_with(handle: Int, stdin: Bytes, env_names: List[String], env_values: List[String], sockets: Bool, lookups: Bool) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "prepare_handler")
+local fn __engine_prepare_handler(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, workdir: String, slots: Int, reuse: Bool) -> Bytes = _
+
+@category("Wasm", "Net.fetch")
+@extern(rust, "wasmhost_engine", "handle")
+local fn __engine_handle(handle: Int, method: String, authority: String, target: String, header_names: List[String], header_values: List[String], body: Bytes, sockets: Bool, lookups: Bool) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "stop_handler")
+local fn __engine_stop_handler(handle: Int) -> Bytes = _
 
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "name")
