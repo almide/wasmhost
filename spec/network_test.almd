@@ -188,3 +188,70 @@ test "run_with keeps run's limits and its refusal of a command that is not valid
   let run = wasmhost.run_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", "http://answer.test/"], capture: 4096, timeout_ms: 300 }, { ...CLOSED, request: slow })!
   assert_eq(ended(run), "past its deadline")
 }
+
+// ── A prepared guest invoked with a network (invoke_with) ──
+
+effect fn prepared_fetch(target: String, timeout_ms: Int, slots: Int) -> wasmhost.Guest = {
+  match wasmhost.prepare(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", target], capture: 4096, timeout_ms: timeout_ms }, slots)! {
+    Ready(g) => g,
+    DoesNotFit(why) => err("the fetch guest does not fit the pool: ${why}"),
+  }
+}
+
+effect fn invoked(g: wasmhost.Guest, policy: wasmhost.GuestPolicy) -> wasmhost.GuestRun = match wasmhost.invoke_with(g, wasmhost.GuestCall {}, policy)! {
+  Finished(run) => run,
+  PoolFull => err("the pool was full"),
+}
+
+test "invoke_with asks a prepared guest's requests of the policy, each run its own, and sends on what it forwards" {
+  let (child, port) = server()!
+  let g = prepared_fetch("http://server.test:${int.to_string(port)}/echo", 0, 2)!
+  var log: List[String] = []
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    log = log + ["${r.method} ${r.host}"]
+    Forward(wasmhost.GuestForward { addresses: ["127.0.0.1"], headers: r.headers + [("x-secret", "S")] })
+  }
+  let policy = { ...CLOSED, request: request }
+  for _ in 0..<3 {
+    let run = invoked(g, policy)!
+    assert_eq(ended(run), "exited 0")
+    assert_eq(said(run.stdout), "200 S echo payload secret=S guest=1")
+  }
+  let _ = process.stop(child, 100)
+  assert_eq(log, ["POST server.test", "POST server.test", "POST server.test"])
+  // The same guest answered by the policy, and refused by a closed one.
+  let answered = invoked(g, { ...CLOSED, request: (r) => Answer(wasmhost.GuestResponse { status: 203, headers: [("x-echo", "policy")], body: bytes.from_string("from the policy") }) })!
+  assert_eq(said(answered.stdout), "203 policy from the policy")
+  let refused = invoked(g, CLOSED)!
+  assert_eq(ended(refused), "exited 1")
+  // invoke gives it no network at all.
+  match wasmhost.invoke(g, wasmhost.GuestCall {})! {
+    Finished(run) => assert_eq(ended(run), "exited 1"),
+    PoolFull => assert(false),
+  }
+}
+
+test "a prepared guest's slot is held while its policy answers, and the deadline holds there too" {
+  let g = prepared_fetch("http://answer.test/", 300, 1)!
+  // While the one slot is in use, a second run of the same guest is not started.
+  var second = "not asked"
+  let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    second = match wasmhost.invoke_with(g, wasmhost.GuestCall {}, CLOSED) {
+      ok(PoolFull) => "pool full",
+      ok(Finished(_)) => "ran",
+      err(why) => why,
+    }
+    Answer(wasmhost.GuestResponse { status: 200, headers: [], body: bytes.from_string("ok") })
+  }
+  let run = invoked(g, { ...CLOSED, request: request })!
+  assert_eq(ended(run), "exited 0")
+  assert_eq(second, "pool full")
+  // A policy slower than the deadline: the run is past it.
+  let slow: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (r) => {
+    let _ = process.exec("sleep", ["1"])
+    Refuse
+  }
+  assert_eq(ended(invoked(g, { ...CLOSED, request: slow })!), "past its deadline")
+  // And the slot is free again.
+  assert_eq(ended(invoked(g, CLOSED)!), "exited 1")
+}

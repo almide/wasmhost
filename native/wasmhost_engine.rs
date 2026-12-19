@@ -22,11 +22,13 @@
 // - usage.rs     what a run used: its thread's CPU time, its peak memory
 // - tls_offer.rs the TLS offer of Almide's `http` client, for a request sent
 //
-// A run with a network (start_with) runs on wasmtime-wasi's runtime threads.
-// Each question it asks (a socket use, a name, an outgoing request, what
-// became of one sent on) waits there until the program, on its own thread,
-// takes it with `step` and gives its answer with the next `step`. Nothing
-// here calls back into Almide.
+// A run with a network asks questions (a socket use, a name, an outgoing
+// request, what became of one sent on); each waits until the program, on its
+// own thread, takes it with `step` and gives its answer with the next
+// `step`. A run start_with starts runs on a thread of its own meanwhile. A
+// run invoke_with starts is a future `step` polls on the program's thread
+// until it asks or ends, so its questions cross no thread. Nothing here
+// calls back into Almide.
 //
 // Each call answers one frame of cells (each an i64 LE length and that many
 // bytes): kind, number, text, stdout, stderr. src/mod.almd reads it. A frame
@@ -46,7 +48,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -345,9 +347,13 @@ enum Message {
 
 /// The guest's side of the channel to the program.
 #[derive(Clone)]
-struct Asker(mpsc::Sender<Message>);
+struct Asker(tokio::sync::mpsc::UnboundedSender<Message>);
 
 impl Asker {
+    fn new(to: tokio::sync::mpsc::UnboundedSender<Message>) -> Asker {
+        Asker(to)
+    }
+
     /// Puts the question to the program; the answer arrives on the receiver.
     /// A question the program does not answer is refused: the sender is
     /// dropped, and every asker below takes that as a refusal.
@@ -817,19 +823,76 @@ pub fn run(
 
 // ── A run with a network, its questions taken one step at a time ───────────
 
-/// A run started by `start_with` and not yet ended.
+/// A run started by `start_with` and not yet ended. The guest runs on a
+/// thread of its own, and `step` waits for what it says.
 struct StartedRun {
-    rx: mpsc::Receiver<Message>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
     // Held until the run ends: dropping it stops the run.
     _stop: tokio::sync::oneshot::Sender<()>,
     capture: Option<Capture>,
+}
+
+/// A run started by `invoke_with` and not yet ended: the guest's
+/// future, polled by `step` on the thread that calls it until the guest asks
+/// a question or ends. Between steps nothing of the guest runs; what the
+/// runtime's own threads carry for it (a request sent on, say) goes on.
+struct PolledRun {
+    future: Pin<Box<dyn Future<Output = Vec<u8>> + Send>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    // Kept so that `rx` is never closed while the future lives.
+    _tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    usage: Arc<Usage>,
+}
+
+enum Steps {
+    Threaded(StartedRun),
+    Polled(PolledRun),
+}
+
+/// A run the program takes the steps of.
+struct Stepped {
+    steps: Steps,
     /// The question the program was last given, waiting for its answer.
     pending: Option<(i64, tokio::sync::oneshot::Sender<Answer>)>,
 }
 
-/// The started runs of this process, by the handle `start_with` gave.
-static STARTED_RUNS: LazyLock<Mutex<HashMap<i64, Arc<Mutex<StartedRun>>>>> = LazyLock::new(Default::default);
+/// What a step brought: a question, or the frame that ends the run.
+enum Said {
+    Asked(Call, tokio::sync::oneshot::Sender<Answer>),
+    Ended(Vec<u8>),
+}
+
+/// The started runs of this process, by the handle `start_with` or
+/// `invoke_with` gave.
+static STARTED_RUNS: LazyLock<Mutex<HashMap<i64, Arc<Mutex<Stepped>>>>> = LazyLock::new(Default::default);
 static NEXT_RUN: AtomicI64 = AtomicI64::new(1);
+
+fn register_run(steps: Steps) -> Vec<u8> {
+    let handle = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+    held(&STARTED_RUNS).insert(handle, Arc::new(Mutex::new(Stepped { steps, pending: None })));
+    frame(STARTED, handle, "", &[], &[])
+}
+
+impl PolledRun {
+    /// Polls the guest on this thread until it asks a question or ends. The
+    /// CPU time of this thread while it does is the guest's.
+    fn poll(&mut self) -> Said {
+        let PolledRun { future, rx, usage, .. } = self;
+        usage.step_begins();
+        let said = wasmtime_wasi::runtime::in_tokio(async {
+            tokio::select! {
+                biased;
+                asked = rx.recv() => match asked {
+                    Some(Message::Ask(call, reply)) => Said::Asked(call, reply),
+                    _ => Said::Ended(not_started("the run stopped without an outcome".to_string())),
+                },
+                ended = future.as_mut() => Said::Ended(ended),
+            }
+        });
+        usage.step_ends();
+        said
+    }
+}
 
 /// Starts `wasm` as `run` does, on the runtime's threads, with a network:
 /// sockets when `sockets` (each use a question), name lookups when `lookups`
@@ -861,13 +924,13 @@ pub fn start_with(
     lookups: bool,
 ) -> Vec<u8> {
     let settings = settings_of(args, env_names, env_values, capture, dir_hosts, dir_guests, dir_readonly, memory_bytes, fuel, timeout_ms, compiled_dir, compiled_readonly, workdir);
-    let (tx, rx) = mpsc::channel::<Message>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let started = (|| {
         let ceilings = Ceilings::of(&settings, false);
         let engine = shared_engine(ceilings)?;
         let code = compiled(ceilings, &engine, wasm, digest, settings.keep.as_ref())?;
         let capture = capture_of(&settings);
-        let given = given(&settings, input_of(stdin_mode, stdin), capture.as_ref(), Some((sockets, lookups)), Some(Asker(tx.clone())))?;
+        let given = given(&settings, input_of(stdin_mode, stdin), capture.as_ref(), Some((sockets, lookups)), Some(Asker::new(tx.clone())))?;
         Ok::<_, String>((engine, code, capture, given))
     })();
     let (engine, code, capture, given) = match started {
@@ -897,10 +960,7 @@ pub fn start_with(
     if let Err(error) = thread {
         return not_started(format!("cannot start the guest's thread: {error}"));
     }
-    let handle = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    let run = StartedRun { rx, _stop: stop, capture, pending: None };
-    held(&STARTED_RUNS).insert(handle, Arc::new(Mutex::new(run)));
-    frame(STARTED, handle, "", &[], &[])
+    register_run(Steps::Threaded(StartedRun { rx, _stop: stop, capture }))
 }
 
 /// Gives the run `handle` the answer to the question it last asked (none for
@@ -910,25 +970,29 @@ pub fn step(handle: i64, answer: &[u8]) -> Vec<u8> {
     let found = held(&STARTED_RUNS).get(&handle).cloned();
     let Some(run) = found else { return not_started("no run is started under this handle".to_string()) };
     let mut run = held(&run);
+    let run = &mut *run;
     if let Some((kind, reply)) = run.pending.take() {
         if let Ok(answered) = answer_of(kind, &mut Cells { rest: answer }) {
             let _ = reply.send(answered);
         }
     }
-    let said = run.rx.recv();
+    let said = match &mut run.steps {
+        Steps::Threaded(started) => match started.rx.blocking_recv() {
+            Some(Message::Ask(call, reply)) => Said::Asked(call, reply),
+            Some(Message::Done(reached, used)) => Said::Ended(end_frame(reached, started.capture.as_ref(), used)),
+            None => Said::Ended(not_started("the run stopped without an outcome".to_string())),
+        },
+        Steps::Polled(polled) => polled.poll(),
+    };
     match said {
-        Ok(Message::Ask(call, reply)) => {
+        Said::Asked(call, reply) => {
             let (kind, question) = question(&call);
             run.pending = Some((kind, reply));
             frame(ASKED, kind, "", &question, &[])
         }
-        Ok(Message::Done(reached, used)) => {
+        Said::Ended(ended) => {
             held(&STARTED_RUNS).remove(&handle);
-            end_frame(reached, run.capture.as_ref(), used)
-        }
-        Err(_) => {
-            held(&STARTED_RUNS).remove(&handle);
-            not_started("the run stopped without an outcome".to_string())
+            ended
         }
     }
 }
@@ -1002,15 +1066,27 @@ pub fn prepare(
     frame(READY, handle, "", &[], &[])
 }
 
-/// One run's place among the instances its guest may have.
-struct Slot(Arc<Prepared>);
+/// What holds a count of its runs, up to its number of slots.
+trait Slotted {
+    fn counted(&self) -> (&AtomicUsize, usize);
+}
 
-impl Slot {
-    fn take(prepared: Arc<Prepared>) -> Option<Slot> {
-        let mut now = prepared.used.load(Ordering::Relaxed);
-        while now < prepared.slots {
-            match prepared.used.compare_exchange_weak(now, now + 1, Ordering::SeqCst, Ordering::Relaxed) {
-                Ok(_) => return Some(Slot(prepared)),
+impl Slotted for Prepared {
+    fn counted(&self) -> (&AtomicUsize, usize) {
+        (&self.used, self.slots)
+    }
+}
+
+/// One run's place among the instances its guest may have.
+struct Slot<T: Slotted>(Arc<T>);
+
+impl<T: Slotted> Slot<T> {
+    fn take(of: Arc<T>) -> Option<Slot<T>> {
+        let (used, slots) = of.counted();
+        let mut now = used.load(Ordering::Relaxed);
+        while now < slots {
+            match used.compare_exchange_weak(now, now + 1, Ordering::SeqCst, Ordering::Relaxed) {
+                Ok(_) => return Some(Slot(of)),
                 Err(other) => now = other,
             }
         }
@@ -1018,18 +1094,21 @@ impl Slot {
     }
 }
 
-impl Drop for Slot {
+impl<T: Slotted> Drop for Slot<T> {
     fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::Relaxed);
+        self.0.counted().0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+fn prepared(handle: i64) -> Option<Arc<Prepared>> {
+    PREPARED.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&handle).cloned()
 }
 
 /// Runs the guest prepared as `handle` in a fresh instance, on this thread,
 /// given `stdin` and `env` besides what it was prepared with, with no
 /// network.
 pub fn invoke(handle: i64, stdin: &[u8], env_names: &[String], env_values: &[String]) -> Vec<u8> {
-    let found = PREPARED.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&handle).cloned();
-    let Some(prepared) = found else { return not_started("no guest is prepared under this handle".to_string()) };
+    let Some(prepared) = prepared(handle) else { return not_started("no guest is prepared under this handle".to_string()) };
     let Some(slot) = Slot::take(prepared) else { return frame(POOL_FULL, 0, "", &[], &[]) };
     let Prepared { engine, linked, settings, .. } = &*slot.0;
     let capture = capture_of(settings);
@@ -1043,4 +1122,62 @@ pub fn invoke(handle: i64, stdin: &[u8], env_names: &[String], env_values: &[Str
     let usage = Usage::new();
     let reached = wasmtime_wasi::runtime::in_tokio(run_linked(engine, linked, given, settings, Deadline::arm(settings.timeout_ms), &usage));
     end_frame(reached, capture.as_ref(), usage.used())
+}
+
+/// Starts the guest prepared as `handle` in a fresh instance, as `invoke`
+/// runs it, with a network: sockets when `sockets` (each use a question),
+/// name lookups when `lookups` (each name a question), and outgoing wasi:http
+/// (each request a question). The frame is the run's handle, for `step`,
+/// which polls the guest on the thread that calls it: the guest runs on the
+/// program's thread, as `invoke`'s does, and its questions cross no thread.
+pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: &[String], sockets: bool, lookups: bool) -> Vec<u8> {
+    let Some(prepared) = prepared(handle) else { return not_started("no guest is prepared under this handle".to_string()) };
+    let Some(slot) = Slot::take(prepared) else { return frame(POOL_FULL, 0, "", &[], &[]) };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let capture = capture_of(&slot.0.settings);
+    let mut given = match given(&slot.0.settings, Input::Given(stdin.to_vec()), capture.as_ref(), Some((sockets, lookups)), Some(Asker::new(tx.clone()))) {
+        Ok(given) => given,
+        Err(why) => return not_started(why),
+    };
+    for (name, value) in env_names.iter().zip(env_values) {
+        given.wasi.env(name, value);
+    }
+    let usage = Usage::polled();
+    let measured = usage.clone();
+    let deadline = Deadline::arm(slot.0.settings.timeout_ms);
+    let future = Box::pin(async move {
+        let Prepared { engine, linked, settings, .. } = &*slot.0;
+        let reached = run_linked(engine, linked, given, settings, deadline, &measured).await;
+        end_frame(reached, capture.as_ref(), measured.used())
+    });
+    register_run(Steps::Polled(PolledRun { future, rx, _tx: tx, usage }))
+}
+
+// ── Names, for the threads that did not prepare ────────────────────────────
+
+const NAMED_GUEST: i64 = 0;
+
+/// The prepared guests (kind 0) the program named, so that a thread it did
+/// not hand them to (an http app's, which reads no local of main) finds them.
+static NAMES: LazyLock<RwLock<HashMap<(i64, String), i64>>> = LazyLock::new(Default::default);
+
+/// Names the prepared guest `handle` (kind 0) `name`, in place of whatever
+/// had that name. Its number is 0 when there is no such one.
+pub fn name(kind: i64, name: &str, handle: i64) -> Vec<u8> {
+    let found = kind == NAMED_GUEST && prepared(handle).is_some();
+    if found {
+        NAMES.write().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((kind, name.to_string()), handle);
+    }
+    frame(READY, i64::from(found), "", &[], &[])
+}
+
+/// The prepared guest (kind 0) named `name`: its handle, and the working
+/// directory it was prepared with; 0 for none.
+pub fn named(kind: i64, name: &str) -> Vec<u8> {
+    let handle = NAMES.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(kind, name.to_string())).copied();
+    let found = handle.filter(|_| kind == NAMED_GUEST).and_then(|handle| Some((handle, prepared(handle)?.settings.workdir.clone())));
+    match found {
+        Some((handle, workdir)) => frame(READY, handle, &workdir, &[], &[]),
+        None => frame(READY, 0, "", &[], &[]),
+    }
 }

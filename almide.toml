@@ -49,7 +49,8 @@ net = []
 
 # The tests also start the echo server spec/network_test.almd sends to
 # (spec/guests/server.py), a process that waits for a policy (sleep), and one
-# that opens a kept file to others (chmod).
+# that opens a kept file to others (chmod); they run a prepared guest from
+# several threads at once (Fan) and time many runs (Time).
 [permissions.test]
-allow = ["Proc", "Fan"]
+allow = ["Proc", "Fan", "Time"]
 proc = ["python3", "sleep", "chmod"]
