@@ -56,6 +56,10 @@ jobs:
           for guest in fetch dial look; do
             almide build --target wasm "$guest.almd" -o "$guest.wasm"
           done
+      # The guest that reports its working directory, an Almide program too.
+      - name: Build the working-directory guest
+        working-directory: spec/guests/cwd
+        run: almide build --target wasm here.almd -o here.wasm
       - name: Test
         run: almide test --locked spec/
       - name: A program cannot make a Preopen or a Guest itself

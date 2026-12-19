@@ -21,7 +21,7 @@ import hash
 import hex
 import io
 
-/// A guest's settings. Each field opens one thing and its default opens nothing: no arguments (args[0] is the guest's own name), no environment, a closed stdin, no directory (dirs takes preopen_read / preopen_write values), no limit. capture 0 gives the guest this process's stdout and stderr; above 0 each is kept, up to that many bytes, and returned. memory_bytes, fuel and timeout_ms 0 mean no ceiling. compiled_dir keeps the guest's compiled code in a directory of this machine (its guest path is not used), so the next program that runs the guest loads it instead of compiling it: from preopen_write, loaded and kept; from preopen_read, only loaded. Code is loaded only from a directory and a file that are this user's and nobody else's to write.
+/// A guest's settings. Each field opens one thing and its default opens nothing: no arguments (args[0] is the guest's own name), no environment, a closed stdin, no directory (dirs takes preopen_read / preopen_write values), no limit. capture 0 gives the guest this process's stdout and stderr; above 0 each is kept, up to that many bytes, and returned. memory_bytes, fuel and timeout_ms 0 mean no ceiling. compiled_dir keeps the guest's compiled code in a directory of this machine (its guest path is not used), so the next program that runs the guest loads it instead of compiling it: from preopen_write, loaded and kept; from preopen_read, only loaded. Code is loaded only from a directory and a file that are this user's and nobody else's to write. workdir (empty: none) is the directory the guest starts in, an absolute guest path, where a relative path it opens is found: told to it as PWD (which Go and Almide programs read) and, to a component, as initial-cwd; it opens nothing, so it is a directory of dirs for the guest to reach it.
 type GuestCommand = {
   args: List[String] = [],
   env: List[(String, String)] = [],
@@ -33,13 +33,17 @@ type GuestCommand = {
   fuel: Int = 0,
   timeout_ms: Int = 0,
   compiled_dir: Preopen? = none,
+  workdir: String = "",
 }
 
 /// How a guest's run ended: its own exit code, its deadline, its fuel used up, or a trap and what it says.
 type GuestEnd = | Exited(Int) | PastDeadline | OutOfFuel | Trapped(String)
 
-/// A finished run: how it ended, and what the guest wrote when the command captured it (empty otherwise).
-type GuestRun = { ended: GuestEnd, stdout: Bytes, stderr: Bytes }
+/// A finished run: how it ended, what the guest wrote when the command captured it (empty otherwise), and what it used.
+type GuestRun = { ended: GuestEnd, stdout: Bytes, stderr: Bytes, usage: GuestUsage }
+
+/// What a run used: the CPU time of the thread that ran the guest, from its instantiation to its end (compiling not counted), in microseconds; the most linear memory the guest held at once, in bytes (tables, stacks and what the host holds not counted); and whether memory_bytes refused a growth.
+type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool }
 
 // ── Directories ──
 // A directory handed to a guest whole. Only preopen_read and preopen_write
@@ -134,7 +138,18 @@ local fn check_dirs(call: String, dirs: List[Preopen]) -> Unit! = {
   ()
 }
 
+// A working directory is a path in the guest's own file system: absolute,
+// since there is nothing for a relative one to start from. It is also told
+// as PWD, so the command's env does not give PWD itself.
+local fn check_workdir(call: String, workdir: String, env: List[(String, String)]) -> Unit! = {
+  guard workdir == "" or string.starts_with(workdir, "/") else err("${call}: the working directory ${workdir} is not an absolute path")
+  check_text(call, "the working directory", workdir)!
+  guard workdir == "" or not list.contains(names(env), "PWD") else err("${call}: workdir is told to the guest as PWD, and env gives PWD too; leave one out")
+  ()
+}
+
 local fn check_command(call: String, c: GuestCommand) -> Unit! = {
+  check_workdir(call, c.workdir, c.env)!
   check_count(call, "capture", c.capture)!
   check_count(call, "memory_bytes", c.memory_bytes)!
   check_count(call, "fuel", c.fuel)!
@@ -153,6 +168,12 @@ local fn check_command(call: String, c: GuestCommand) -> Unit! = {
 local fn names(pairs: List[(String, String)]) -> List[String] = pairs |> list.map((pair) => pair.0)
 
 local fn values(pairs: List[(String, String)]) -> List[String] = pairs |> list.map((pair) => pair.1)
+
+// The guest's environment: the command's, then PWD for its working
+// directory, which Go and Almide programs read (a component is also told it
+// as initial-cwd; wasi-libc reads neither).
+local fn env_of(c: GuestCommand) -> List[(String, String)] =
+  if c.workdir == "" then c.env else c.env + [("PWD", c.workdir)]
 
 local fn dir_hosts(dirs: List[Preopen]) -> List[String] = dirs |> list.map((d) => preopen_host(d))
 
@@ -189,8 +210,8 @@ effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
     wasm,
     hash.sha256_hex(wasm),
     c.args,
-    names(c.env),
-    values(c.env),
+    names(env_of(c)),
+    values(env_of(c)),
     stdin_mode(c),
     c.stdin ?? bytes.new(),
     c.capture,
@@ -202,6 +223,7 @@ effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
     c.timeout_ms,
     compiled_host(c.compiled_dir),
     compiled_readonly(c.compiled_dir),
+    c.workdir,
   )
   finished("wasmhost.run", f)
 }
@@ -250,8 +272,8 @@ effect fn run_with(wasm: Bytes, c: GuestCommand, policy: GuestPolicy) -> Result[
     wasm,
     hash.sha256_hex(wasm),
     c.args,
-    names(c.env),
-    values(c.env),
+    names(env_of(c)),
+    values(env_of(c)),
     stdin_mode(c),
     c.stdin ?? bytes.new(),
     c.capture,
@@ -263,6 +285,7 @@ effect fn run_with(wasm: Bytes, c: GuestCommand, policy: GuestPolicy) -> Result[
     c.timeout_ms,
     compiled_host(c.compiled_dir),
     compiled_readonly(c.compiled_dir),
+    c.workdir,
     policy.sockets,
     policy.lookups,
   )
@@ -381,7 +404,8 @@ local fn asked_at(f: Bytes, pos: Int) -> (GuestRequest, Int) = {
 // ── A guest prepared once and invoked many times ──
 
 /// A guest compiled and linked by prepare, to be run by invoke. Only prepare makes one.
-mod type Guest = Int
+// The engine's handle, and the working directory it was prepared with.
+mod type Guest = (Int, String)
 
 /// Whether a guest was prepared: ready to be invoked, or it does not fit the pool its instances would come from and why (a 64-bit memory, or more memories, tables or instances than a slot has). One that does not fit can still be run with run.
 type GuestFit = | Ready(Guest) | DoesNotFit(String)
@@ -402,8 +426,8 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
     wasm,
     hash.sha256_hex(wasm),
     c.args,
-    names(c.env),
-    values(c.env),
+    names(env_of(c)),
+    values(env_of(c)),
     c.capture,
     dir_hosts(c.dirs),
     dir_guests(c.dirs),
@@ -413,10 +437,11 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
     c.timeout_ms,
     compiled_host(c.compiled_dir),
     compiled_readonly(c.compiled_dir),
+    c.workdir,
     slots,
   )
   let (kind, number, text, _, _) = frame_of(f)
-  if kind == 6 then ok(Ready(Guest(number)))
+  if kind == 6 then ok(Ready(Guest((number, c.workdir))))
   else if kind == 7 then ok(DoesNotFit(text))
   else err("wasmhost.prepare: ${text}")
 }
@@ -424,6 +449,7 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
 /// Runs the prepared guest g to its end in a fresh instance, on the calling thread, with no network. err when the run cannot start.
 effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
   check_env("wasmhost.invoke", call.env)!
+  guard guest_workdir(g) == "" or not list.contains(names(call.env), "PWD") else err("wasmhost.invoke: the guest was prepared with a workdir, told to it as PWD, and the call gives PWD too; leave one out")
   // A prepared guest may share this program's stdout: what the program wrote comes first.
   io.print("")
   let f = __engine_invoke(guest_handle(g), call.stdin ?? bytes.new(), names(call.env), values(call.env))
@@ -436,14 +462,20 @@ effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
 }
 
 local fn guest_handle(g: Guest) -> Int = match g {
-  Guest(n) => n,
+  Guest((n, _)) => n,
+}
+
+local fn guest_workdir(g: Guest) -> String = match g {
+  Guest((_, workdir)) => workdir,
 }
 
 // ── What the engine answers ──
 // One frame of cells, each an i64 LE length and that many bytes: the kind and
-// a number as eight-byte i64 LE cells, then a text, stdout and stderr. The
-// kinds are listed in native/wasmhost_engine.rs. A question (kind 9) and its
-// answer are cells of the same kind.
+// a number as eight-byte i64 LE cells, then a text, stdout and stderr, and
+// for a run's end what it used (CPU microseconds, peak memory bytes, 1 when
+// the memory ceiling refused a growth). The kinds are listed in
+// native/wasmhost_engine.rs. A question (kind 9) and its answer are cells of
+// the same kind.
 
 local fn cell_at(f: Bytes, pos: Int) -> (Bytes, Int) = {
   let n = bytes.get_i64_le(f, pos) ?? 0
@@ -510,9 +542,22 @@ local fn ending(kind: Int, number: Int, text: String) -> GuestEnd = match kind {
   _ => Trapped(text),
 }
 
+// What a run's end says it used: the three cells after the first five.
+local fn usage_of(f: Bytes) -> GuestUsage = {
+  var at = 0
+  for _ in 0..<5 {
+    let (_, next) = cell_at(f, at)
+    at = next
+  }
+  let (cpu, p1) = int_at(f, at)
+  let (peak, p2) = int_at(f, p1)
+  let (hit, _) = int_at(f, p2)
+  GuestUsage { cpu_us: cpu, memory_peak_bytes: peak, memory_limit_hit: hit != 0 }
+}
+
 local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
   let (kind, number, text, written, warned) = frame_of(f)
-  if kind >= 0 and kind <= 3 then ok(GuestRun { ended: ending(kind, number, text), stdout: written, stderr: warned })
+  if kind >= 0 and kind <= 3 then ok(GuestRun { ended: ending(kind, number, text), stdout: written, stderr: warned, usage: usage_of(f) })
   else if kind == 5 then err("${call}: ${text}")
   else err("${call}: the engine answered an unknown kind ${int.to_string(kind)}")
 }
@@ -524,11 +569,11 @@ local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
 
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "run")
-local fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool) -> Bytes = _
+local fn __engine_run(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, workdir: String) -> Bytes = _
 
 @category("Wasm", "Net.fetch")
 @extern(rust, "wasmhost_engine", "start_with")
-local fn __engine_start_with(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, sockets: Bool, lookups: Bool) -> Bytes = _
+local fn __engine_start_with(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], stdin_mode: Int, stdin: Bytes, capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, workdir: String, sockets: Bool, lookups: Bool) -> Bytes = _
 
 @category("Wasm", "Net.fetch")
 @extern(rust, "wasmhost_engine", "step")
@@ -536,7 +581,7 @@ local fn __engine_step(handle: Int, answer: Bytes) -> Bytes = _
 
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "prepare")
-local fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, slots: Int) -> Bytes = _
+local fn __engine_prepare(wasm: Bytes, digest: String, args: List[String], env_names: List[String], env_values: List[String], capture: Int, dir_hosts: List[String], dir_guests: List[String], dir_readonly: List[Bool], memory_bytes: Int, fuel: Int, timeout_ms: Int, compiled_dir: String, compiled_readonly: Bool, workdir: String, slots: Int) -> Bytes = _
 
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "invoke")

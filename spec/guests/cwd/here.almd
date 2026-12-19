@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Prints its PWD, then the text of in.txt, a relative path.
+import env
+import fs
+
+effect fn main() -> Unit = {
+  println(env.get("PWD") ?? "")
+  println(string.trim(fs.read_text("in.txt")!))
+}
