@@ -7,11 +7,11 @@ on:
 permissions:
   contents: read
 env:
-  ALMIDE_VERSION: v0.72.0-rc3
+  ALMIDE_VERSION: v0.72.0-rc5
   ALMIDE_ARCHIVE: almide-linux-x86_64.tar.gz
   # The archive's SHA-256 as the release published it; the release's own
   # checksum file is checked too.
-  ALMIDE_SHA256: a418dc5951ce040448f458b2fb78db567b15f47bfd402ef4e01922022811650d
+  ALMIDE_SHA256: d922b83bcae2a92b68f2a8c4003be5ddac1ae176ef900e1c584cbf4620c99562
   # Refuse what [permissions] does not grant now, as the next release does.
   ALMIDE_ENFORCE_PERMISSIONS: "1"
 jobs:

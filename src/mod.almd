@@ -647,11 +647,11 @@ local fn handled(call: String, f: Bytes) -> Result[GuestHandled, String] = {
 // the same kind.
 
 local fn cell_at(f: Bytes, pos: Int) -> (Bytes, Int) = {
-  let n = bytes.get_i64_le(f, pos) ?? 0
+  let n = bytes.try_get_int(f, pos, I64Le) ?? 0
   (bytes.slice(f, pos + 8, pos + 8 + n), pos + 8 + n)
 }
 
-local fn number_of(cell: Bytes) -> Int = bytes.get_i64_le(cell, 0) ?? 0
+local fn number_of(cell: Bytes) -> Int = bytes.try_get_int(cell, 0, I64Le) ?? 0
 
 local fn int_at(f: Bytes, pos: Int) -> (Int, Int) = {
   let (cell, next) = cell_at(f, pos)
@@ -677,15 +677,15 @@ local fn texts_at(f: Bytes, pos: Int) -> (List[String], Int) = {
 }
 
 local fn cell_of(b: Bytes) -> Bytes = {
-  var out = bytes.new()
-  bytes.append_i64_le(out, bytes.len(b))
+  var out = bytes.new_buf()
+  bytes.append_int(out, bytes.len(b), I64Le)
   out + b
 }
 
 local fn int_cell(n: Int) -> Bytes = {
-  var out = bytes.new()
-  bytes.append_i64_le(out, n)
-  cell_of(out)
+  var out = bytes.new_buf()
+  bytes.append_int(out, n, I64Le)
+  cell_of(bytes.to_bytes(out))
 }
 
 local fn text_cells(texts: List[String]) -> Bytes = list.fold(
