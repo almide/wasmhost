@@ -14,6 +14,9 @@
 // rename what is replaced here, wasmtime's own bind runs: it asks the same
 // policy through the address check, which refuses a bind it would have to
 // move, so nothing is ever opened at an address the policy did not give.
+//
+// A WASI 0.2 connect's start is replaced too, so that its checks are asked
+// before it returns (see `ask_ahead`).
 
 /// What the policy decides about one socket use.
 enum SocketReply {
@@ -46,9 +49,11 @@ struct Moved {
 /// the policy moved.
 struct Binds {
     asker: Asker,
-    /// Binds decided and being made: wasmtime asks its address check
-    /// about each once more, and is answered from here.
-    decided: Mutex<Vec<(&'static str, SocketAddr)>>,
+    /// Uses decided before wasmtime's address check reaches them, with
+    /// whether each is allowed: binds decided and being made, and the
+    /// checks of a WASI 0.2 connect asked ahead. wasmtime asks its address
+    /// check about each once more, and is answered from here.
+    decided: Mutex<Vec<(&'static str, SocketAddr, bool)>>,
     moved: Mutex<Vec<Moved>>,
 }
 
@@ -57,22 +62,43 @@ impl Binds {
         Binds { asker, decided: Mutex::default(), moved: Mutex::default() }
     }
 
-    /// Whether a bind at `at` was decided already; it is answered once.
-    fn take_decided(&self, used: &'static str, at: SocketAddr) -> bool {
+    /// What was decided already about `used` at `at`, the latest first;
+    /// each decision answers once.
+    fn take_decided(&self, used: &'static str, at: SocketAddr) -> Option<bool> {
         let mut decided = held(&self.decided);
-        let found = decided.iter().position(|bind| *bind == (used, at));
-        found.map(|i| decided.swap_remove(i)).is_some()
+        let found = decided.iter().rposition(|&(u, a, _)| (u, a) == (used, at));
+        found.map(|i| decided.remove(i).2)
     }
 
     /// wasmtime's address check. A use it makes itself (the implicit bind
     /// of a connect, a listen, a datagram) is allowed or not: there is no
     /// bind of the guest's to move.
     fn check(&self, used: &'static str, at: SocketAddr) -> Pin<Box<dyn Future<Output = bool> + Send + Sync>> {
-        if self.take_decided(used, at) {
-            return Box::pin(async { true });
+        if let Some(allowed) = self.take_decided(used, at) {
+            return Box::pin(async move { allowed });
         }
         let answer = self.asker.ask(Call::Socket(used, at));
         Box::pin(async move { matches!(answer.await, Ok(Answer::Socket(SocketReply::Allow))) })
+    }
+
+    /// Asks a WASI 0.2 connect's checks now, in wasmtime's order (the
+    /// implicit bind of a socket not bound yet, then the connect), and keeps
+    /// the answers for its address check. wasmtime asks them in the future
+    /// of the connect, which finish-connect polls once: when an answer is
+    /// still on its way, a guest whose libc reads that first "not yet" as a
+    /// connection in progress (Rust's connect_timeout over wasi-libc) is
+    /// never told the refusal, and believes it connected though nothing was
+    /// opened. Asked here, before start-connect returns, the answers are in
+    /// place by the first poll, and a refusal is the first poll's error.
+    async fn ask_ahead(&self, implicit: Option<SocketAddr>, at: SocketAddr) {
+        for (used, at) in implicit.map(|bind| ("TcpBind", bind)).into_iter().chain([("TcpConnect", at)]) {
+            let allowed = matches!(self.asker.ask(Call::Socket(used, at)).await, Ok(Answer::Socket(SocketReply::Allow)));
+            held(&self.decided).push((used, at, allowed));
+            // wasmtime stops at the first refusal, and asks nothing more.
+            if !allowed {
+                break;
+            }
+        }
     }
 
     /// Where a bind the guest asks for is made; `None` is refused.
@@ -133,7 +159,7 @@ macro_rules! replace_binds {
                 };
                 let Some(placed) = placed else { return Ok((Err(ErrorCode::AccessDenied),)) };
                 if let Some(binds) = &binds {
-                    held(&binds.decided).push(($used, placed));
+                    held(&binds.decided).push(($used, placed, true));
                 }
                 let bound = Sockets::$bind_fn(&mut ctx.sockets(), this, $($network,)? placed.into()).await;
                 if let Some(binds) = &binds {
@@ -183,7 +209,46 @@ fn guard_binds(linker: &mut ComponentLinker<ComponentCtx>, p3: bool) -> wasmtime
             "[method]tcp-socket.start-bind" => start_bind(network: Network), "[method]tcp-socket.local-address" => local_address, remote_address);
         replace_binds!(linker, "wasi:sockets/udp@0.2.12", "UdpBind", udp::UdpSocket, udp::HostUdpSocket, network::Host, IpSocketAddress,
             "[method]udp-socket.start-bind" => start_bind(network: Network), "[method]udp-socket.local-address" => local_address, remote_address);
+        guard_connect_p2(linker)?;
     }
     linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// Puts in place of WASI 0.2's start-connect one that asks the connect's
+/// checks of the policy before it returns (`Binds::ask_ahead`), and then
+/// starts wasmtime's own connect, whose address check takes those answers.
+/// A connect wasmtime refuses before its checks (an address that is not
+/// valid, a socket in the wrong state) asks nothing. WASI 0.3's connect
+/// awaits its checks to the end, so it is left as it is.
+fn guard_connect_p2(linker: &mut ComponentLinker<ComponentCtx>) -> wasmtime::Result<()> {
+    use wasmtime_wasi::p2::bindings::sockets::network::{Host as Errors, IpAddressFamily, IpSocketAddress, Network};
+    use wasmtime_wasi::p2::bindings::sockets::tcp::{HostTcpSocket as Sockets, TcpSocket};
+    let mut interface = linker.instance("wasi:sockets/tcp@0.2.12")?;
+    interface.func_wrap_async(
+        "[method]tcp-socket.start-connect",
+        |mut store: wasmtime::StoreContextMut<'_, ComponentCtx>, (this, network, remote): (Resource<TcpSocket>, Resource<Network>, IpSocketAddress)| {
+            Box::new(async move {
+                let ctx = store.data_mut();
+                let rep = this.rep();
+                let at = SocketAddr::from(remote);
+                // Read before the connect starts, which moves the socket on.
+                let bound = Sockets::local_address(&mut ctx.sockets(), Resource::new_borrow(rep)).is_ok();
+                let family = Sockets::address_family(&mut ctx.sockets(), Resource::new_borrow(rep))?;
+                let started = Sockets::start_connect(&mut ctx.sockets(), this, network, remote);
+                if let (Ok(()), Some(binds)) = (&started, ctx.binds.clone()) {
+                    let unspecified: IpAddr = match family {
+                        IpAddressFamily::Ipv4 => std::net::Ipv4Addr::UNSPECIFIED.into(),
+                        IpAddressFamily::Ipv6 => std::net::Ipv6Addr::UNSPECIFIED.into(),
+                    };
+                    binds.ask_ahead((!bound).then_some(SocketAddr::new(unspecified, 0)), at).await;
+                }
+                Ok((match started {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Errors::convert_error_code(&mut ctx.sockets(), error)?),
+                },))
+            })
+        },
+    )?;
     Ok(())
 }

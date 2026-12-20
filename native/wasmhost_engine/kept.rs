@@ -62,8 +62,6 @@ mod kept {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use sha2::{Digest, Sha256};
-
     use super::{Code, Engine, Keep};
 
     /// Where one guest's code for one engine is kept: a name in a directory
@@ -138,10 +136,10 @@ mod kept {
             return None;
         }
         let dir = own_dir(keep, user)?;
-        let mut made_for = Feed(Sha256::new());
+        let mut made_for = Feed(ring::digest::Context::new(&ring::digest::SHA256));
         engine.precompile_compatibility_hash().hash(&mut made_for);
         let kind = if component { "component" } else { "module" };
-        let name = format!("{kind}-{digest}-{}.cwasm", hex(&made_for.0.finalize()[..8]));
+        let name = format!("{kind}-{digest}-{}.cwasm", hex(&made_for.0.finish().as_ref()[..8]));
         Some(Place { file: dir.join(name), component, readonly: keep.readonly, user })
     }
 
@@ -203,7 +201,9 @@ mod kept {
     /// defence against someone who writes the file: that is what the owner
     /// is for.
     fn undamaged(file: &Path) -> io::Result<bool> {
-        const PIECE: usize = 1 << 20;
+        // Small enough to come from the heap the process has: a large one
+        // is mapped afresh, and each of its pages faulted in as it is read.
+        const PIECE: usize = 64 << 10;
         let mut file = File::open(file)?;
         let Some(length) = file.metadata()?.len().checked_sub(8) else { return Ok(false) };
         let mut made = (&mut file).take(length);
@@ -237,15 +237,26 @@ mod kept {
     }
 
     impl Sum {
-        /// Adds `bytes`. Only the last piece may be no multiple of 32.
+        /// Adds `bytes`. Only the last piece may be no multiple of 32: its
+        /// last block is padded with zeros.
         pub fn add(&mut self, bytes: &[u8]) {
             self.length += bytes.len() as u64;
-            for block in bytes.chunks(32) {
-                let mut words = [0; 32];
-                words[..block.len()].copy_from_slice(block);
-                for (lane, word) in self.lanes.iter_mut().zip(words.chunks_exact(8)) {
-                    *lane = mix(*lane, word.iter().rev().fold(0, |n, byte| n << 8 | u64::from(*byte)));
-                }
+            let (blocks, rest) = bytes.as_chunks::<32>();
+            for block in blocks {
+                self.block(block);
+            }
+            if !rest.is_empty() {
+                let mut padded = [0; 32];
+                padded[..rest.len()].copy_from_slice(rest);
+                self.block(&padded);
+            }
+        }
+
+        /// One block: each lane takes its word, read little-endian.
+        fn block(&mut self, block: &[u8; 32]) {
+            let (words, _) = block.as_chunks::<8>();
+            for (lane, word) in self.lanes.iter_mut().zip(words) {
+                *lane = mix(*lane, u64::from_le_bytes(*word));
             }
         }
 
@@ -263,7 +274,7 @@ mod kept {
     }
 
     /// Feeds what a `Hash` writes to a SHA-256.
-    struct Feed(Sha256);
+    struct Feed(ring::digest::Context);
 
     impl Hasher for Feed {
         fn finish(&self) -> u64 {

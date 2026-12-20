@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // The wasmtime calls behind wasmhost. Everything that decides is Almide
-// (src/mod.almd): what a guest is given, whether the settings are valid, the
-// digest a compiled guest is found again by, what an ending means, and every
-// question a guest's network asks. This file only sets up wasmtime from
-// settings already decided, runs the guest, carries its questions out and
-// the program's answers in, and says how it ended.
+// (src/mod.almd): what a guest is given, whether the settings are valid, what
+// an ending means, and every question a guest's network asks. This file only
+// sets up wasmtime from settings already decided, runs the guest, carries its
+// questions out and the program's answers in, and says how it ended; and it
+// computes the SHA-256 a compiled guest is found again by (`digest`), which
+// src/mod.almd passes back to it.
 //
 // Adapted from crates/almide-rt-core/src/wasmhost_core.rs and the files it
 // includes, of almide/almide at 678184cf97 (the branch
@@ -27,10 +28,10 @@
 // A run with a network asks questions (a socket use, a name, an outgoing
 // request, what became of one sent on); each waits until the program, on its
 // own thread, takes it with `step` and gives its answer with the next
-// `step`. A run start_with starts runs on a thread of its own meanwhile. A
-// run invoke_with or handle starts is a future `step` polls on the program's
-// thread until it asks or ends, so its questions cross no thread. Nothing
-// here calls back into Almide.
+// `step`. A run start_with, invoke_with or handle starts is a future `step`
+// polls on the program's thread until it asks or ends, so its questions
+// cross no thread and no thread is started for it. Nothing here calls back
+// into Almide.
 //
 // Each call answers one frame of cells (each an i64 LE length and that many
 // bytes): kind, number, text, stdout, stderr. src/mod.almd reads it. A frame
@@ -293,9 +294,17 @@ fn compile(engine: &Engine, bytes: &[u8]) -> Result<Code, String> {
 /// emptied before it holds more than this many.
 const KEPT: usize = 32;
 
+/// The SHA-256 of a guest's bytes, as 64 lowercase hex digits: the digest
+/// its compiled code is found again by. ring's, the assembly rustls already
+/// links, which uses the processor's SHA or vector instructions where it
+/// has them.
+pub fn digest(wasm: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, wasm).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The guest compiled for `engine`, found again by `digest` (the SHA-256 of
-/// its bytes, which src/mod.almd computes): as this process has it, as
-/// `keep` has it, or compiled now and put there.
+/// its bytes, which src/mod.almd asks `digest` for): as this process has it,
+/// as `keep` has it, or compiled now and put there.
 fn compiled(ceilings: Ceilings, engine: &Engine, bytes: &[u8], digest: &str, keep: Option<&Keep>) -> Result<Code, String> {
     static CODE: LazyLock<Mutex<HashMap<(Ceilings, String), Code>>> = LazyLock::new(Default::default);
     let key = (ceilings, digest.to_string());
@@ -344,10 +353,10 @@ enum Answer {
     Noted,
 }
 
-/// What a run sends to the thread that takes its steps.
+/// What a run sends to the thread that takes its steps: a question, with
+/// where its answer goes.
 enum Message {
     Ask(Call, tokio::sync::oneshot::Sender<Answer>),
-    Done(Reached, Used),
 }
 
 /// The guest's side of the channel to the program. Its clones share one
@@ -835,18 +844,9 @@ pub fn run(
 
 // ── A run with a network, its questions taken one step at a time ───────────
 
-/// A run started by `start_with` and not yet ended. The guest runs on a
-/// thread of its own, and `step` waits for what it says.
-struct StartedRun {
-    rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
-    // Held until the run ends: dropping it stops the run.
-    _stop: tokio::sync::oneshot::Sender<()>,
-    capture: Option<Capture>,
-}
-
-/// A run started by `invoke_with` or `handle` and not yet ended: the guest's
-/// future, polled by `step` on the thread that calls it until the guest asks
-/// a question or ends. Between steps nothing of the guest runs; what the
+/// A run started by `start_with`, `invoke_with` or `handle` and not yet
+/// ended: the guest's future, polled by `step` on the thread that calls it
+/// until the guest asks a question or ends. Dropping it stops the run. Between steps nothing of the guest runs; what the
 /// runtime's own threads carry for it (a request sent on, say) goes on.
 struct PolledRun {
     future: Pin<Box<dyn Future<Output = Vec<u8>> + Send>>,
@@ -856,14 +856,9 @@ struct PolledRun {
     usage: Arc<Usage>,
 }
 
-enum Steps {
-    Threaded(StartedRun),
-    Polled(PolledRun),
-}
-
 /// A run the program takes the steps of.
 struct Stepped {
-    steps: Steps,
+    steps: PolledRun,
     /// The question the program was last given, waiting for its answer.
     pending: Option<(i64, tokio::sync::oneshot::Sender<Answer>)>,
 }
@@ -879,7 +874,7 @@ enum Said {
 static STARTED_RUNS: LazyLock<Mutex<HashMap<i64, Arc<Mutex<Stepped>>>>> = LazyLock::new(Default::default);
 static NEXT_RUN: AtomicI64 = AtomicI64::new(1);
 
-fn register_run(steps: Steps) -> Vec<u8> {
+fn register_run(steps: PolledRun) -> Vec<u8> {
     let handle = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     held(&STARTED_RUNS).insert(handle, Arc::new(Mutex::new(Stepped { steps, pending: None })));
     frame(STARTED, handle, "", &[], &[])
@@ -906,13 +901,14 @@ impl PolledRun {
     }
 }
 
-/// Starts `wasm` as `run` does, on the runtime's threads, with a network:
-/// sockets when `sockets` (each use a question), name lookups when `lookups`
-/// (each name a question), and outgoing wasi:http (each request a question).
-/// The frame is the run's handle, for `step`. The guest runs on a thread of
-/// its own, which polls it from its instantiation to its end, so that the
-/// CPU time of that thread is the guest's; what it does on the runtime's
-/// threads besides (a request sent on, say) is not counted, as for `run`.
+/// Starts `wasm` as `run` does, with a network: sockets when `sockets` (each
+/// use a question), name lookups when `lookups` (each name a question), and
+/// outgoing wasi:http (each request a question). The frame is the run's
+/// handle, for `step`, which polls the guest on the thread that calls it, as
+/// for `invoke_with`: the guest runs on the program's thread, as `run`'s
+/// does, and the CPU time of its steps there is the guest's; what it does on
+/// the runtime's threads besides (a request sent on, say) is not counted, as
+/// for `run`.
 #[allow(clippy::too_many_arguments)]
 pub fn start_with(
     wasm: &[u8],
@@ -940,39 +936,23 @@ pub fn start_with(
     let started = (|| {
         let ceilings = Ceilings::of(&settings, false);
         let engine = shared_engine(ceilings)?;
-        let code = compiled(ceilings, &engine, wasm, digest, settings.keep.as_ref())?;
+        let linked = link_guest(&engine, &compiled(ceilings, &engine, wasm, digest, settings.keep.as_ref())?)?;
         let capture = capture_of(&settings);
         let given = given(&settings, input_of(stdin_mode, stdin), capture.as_ref(), Some((sockets, lookups)), Some(Asker::new(tx.clone())))?;
-        Ok::<_, String>((engine, code, capture, given))
+        Ok::<_, String>((engine, linked, capture, given))
     })();
-    let (engine, code, capture, given) = match started {
+    let (engine, linked, capture, given) = match started {
         Ok(started) => started,
         Err(why) => return not_started(why),
     };
+    let usage = Usage::polled();
+    let measured = usage.clone();
     let deadline = Deadline::arm(settings.timeout_ms);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let thread = std::thread::Builder::new().name("wasmhost-guest".to_string()).spawn(move || {
-        let usage = Usage::new();
-        let reached = wasmtime_wasi::runtime::in_tokio(async {
-            let run = async {
-                match link_guest(&engine, &code) {
-                    Ok(linked) => run_linked(&engine, &linked, given, &settings, deadline, &usage).await,
-                    Err(why) => Err(NotRun::Because(why)),
-                }
-            };
-            tokio::select! {
-                reached = run => Some(reached),
-                _ = stopped => None,
-            }
-        });
-        if let Some(reached) = reached {
-            let _ = tx.send(Message::Done(reached, usage.used()));
-        }
+    let future = Box::pin(async move {
+        let reached = run_linked(&engine, &linked, given, &settings, deadline, &measured).await;
+        end_frame(reached, capture.as_ref(), measured.used())
     });
-    if let Err(error) = thread {
-        return not_started(format!("cannot start the guest's thread: {error}"));
-    }
-    register_run(Steps::Threaded(StartedRun { rx, _stop: stop, capture }))
+    register_run(PolledRun { future, rx, _tx: tx, usage })
 }
 
 /// Gives the run `handle` the answer to the question it last asked (none for
@@ -988,14 +968,7 @@ pub fn step(handle: i64, answer: &[u8]) -> Vec<u8> {
             let _ = reply.send(answered);
         }
     }
-    let said = match &mut run.steps {
-        Steps::Threaded(started) => match started.rx.blocking_recv() {
-            Some(Message::Ask(call, reply)) => Said::Asked(call, reply),
-            Some(Message::Done(reached, used)) => Said::Ended(end_frame(reached, started.capture.as_ref(), used)),
-            None => Said::Ended(not_started("the run stopped without an outcome".to_string())),
-        },
-        Steps::Polled(polled) => polled.poll(),
-    };
+    let said = run.steps.poll();
     match said {
         Said::Asked(call, reply) => {
             let (kind, question) = question(&call);
@@ -1162,7 +1135,7 @@ pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: 
         let reached = run_linked(engine, linked, given, settings, deadline, &measured).await;
         end_frame(reached, capture.as_ref(), measured.used())
     });
-    register_run(Steps::Polled(PolledRun { future, rx, _tx: tx, usage }))
+    register_run(PolledRun { future, rx, _tx: tx, usage })
 }
 
 include!("wasmhost_engine/handler.rs");
@@ -1267,7 +1240,7 @@ pub fn handle(
         }
         served_frame(served, capture.as_ref(), used)
     });
-    register_run(Steps::Polled(PolledRun { future, rx, _tx: tx, usage }))
+    register_run(PolledRun { future, rx, _tx: tx, usage })
 }
 
 /// Takes the handler prepared as `handle` away: no request starts through it

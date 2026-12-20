@@ -75,9 +75,9 @@ type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool 
   from its instantiation to its end. Compiling and linking are before it and
   not counted, nor what the host does for the guest on other threads (a
   request `run_with` sends on, say). `run` and `invoke` run the guest on the
-  calling thread; `run_with` on a thread of its own, for this. `invoke_with`
-  and `handle` run it on the calling thread between the policy's answers,
-  and count only that: the policy's own time is not the guest's.
+  calling thread. `run_with`, `invoke_with` and `handle` run it on the
+  calling thread between the policy's answers, and count only that: the
+  policy's own time is not the guest's.
 - `memory_peak_bytes`: the most linear memory the guest held at once, in
   bytes: what its memories were granted, summed, which is their peak, since a
   linear memory never shrinks. Tables, stacks and what the host holds are not
@@ -115,6 +115,10 @@ function that fails refuses.
   name (`TcpConnect`, `TcpBind`, `TcpListen`, `TcpAccept`, `UdpBind`,
   `UdpSend`, `UdpReceive`), its address and its port, the bind wasmtime makes
   itself before a connect (`TcpBind` at `0.0.0.0` or `::`, port 0) included.
+  A WASI 0.2 guest's connect asks both before its start returns, so a refusal
+  is the connect's first answer: wasi-libc takes a connect that is not done
+  at once as one in progress, and would otherwise read a refusal that came
+  later as a connection made.
   The answer is `Deny`, `Allow`, or, for a bind the guest asks for,
   `BindAt(address, port)`: the bind is made there, and the guest is told the
   address it asked for. Without `sockets` nothing is asked and nothing opens.
@@ -377,6 +381,8 @@ for guest in fetch dial look web; do
   (cd spec/guests/net && almide build --target wasm "$guest.almd" -o "$guest.wasm")
 done
 (cd spec/guests/cwd && almide build --target wasm here.almd -o here.wasm)
+(cd spec/guests/rust && cargo build --release --target wasm32-wasip2 &&
+  cp target/wasm32-wasip2/release/connect.wasm .)
 almide test --locked spec/
 ```
 
@@ -385,32 +391,37 @@ almide test --locked spec/
 `spec/guests/cwd/here.almd`, built as above, in a working directory. `spec/network_test.almd`
 runs the Almide programs in `spec/guests/net/`, built to WASI 0.3 components
 as above, under policies, with `run_with` and `invoke_with`, against an HTTP
-server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`).
+server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`), and
+`spec/guests/rust/`, a Rust program built to a WASI 0.2 component (it needs
+the `wasm32-wasip2` target), whose connect goes through wasi-libc.
 `spec/serve_test.almd` serves `spec/guests/net/web.almd`, a `wasi:http`
 handler, with `handle`. Each of the two files with a prepared guest has a
-test that runs it 500 times and prints what a run took: not a benchmark, a
-floor far below it that catches a path a hundred times slower than it should
-be.
+test that runs it 500 times and prints what a run took, and
+`spec/wasmhost_test.almd` runs a guest 300 times each with `run` and
+`run_with`: not benchmarks, floors far below them that catch a path a
+hundred times slower than it should be (`almide test --show-output` prints
+the times).
 
 ## Layout
 
 | | |
 |---|---|
-| `src/mod.almd` | the API, the checks of a command, `Preopen`, the digest, what an ending means, and how each of a guest's questions reads and is answered |
+| `src/mod.almd` | the API, the checks of a command, `Preopen`, what an ending means, and how each of a guest's questions reads and is answered |
 | `native/wasmhost_engine.rs` | the wasmtime calls only: engines, compiling, linking WASI and `wasi:http`, a store under its limits, a run, a run with a network taken one question at a time, the pool, a handler's requests |
 | `native/wasmhost_engine/` | included by it: `binds.rs`, `net.rs` (lookups, outgoing requests, sending), `replace.rs`, `frame.rs` (a question and its answer as bytes), `usage.rs` (what a run used), `kept.rs` and `kept_load.rs` (compiled code on disk), `tls_offer.rs` (Almide's `http` TLS offer, copied), `handler.rs` (a `wasi:http` handler, one request at a time) |
 | `spec/` | the tests above |
 | `review/` | `native.toml`, the review record; the rest is provenance from almide/almide's `docs/wasmhost-package/` |
 | `ci/` | a program granted as above, and one that tries to forge a `Preopen`, a `Guest` and a `Handler` |
 
-The Almide side is 781 lines (`src/mod.almd`); the Rust side is 1,318
-(`native/wasmhost_engine.rs`) and 1,928 included from
-`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with eleven entry
-points (`run`, `start_with`, `step`, `prepare`, `invoke`, `invoke_with`,
-`prepare_handler`, `handle`, `stop_handler`, `name`, `named`) taking flat
-lists, numbers and bytes, and answering one byte frame that `src/mod.almd`
-reads. Nothing calls back into Almide: `run_with`, `invoke_with` and
-`handle` take each question with `step` and hand its answer to the next.
+The Almide side is 785 lines (`src/mod.almd`); the Rust side is 1,291
+(`native/wasmhost_engine.rs`) and 2,004 included from
+`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with twelve entry
+points (`digest`, `run`, `start_with`, `step`, `prepare`, `invoke`,
+`invoke_with`, `prepare_handler`, `handle`, `stop_handler`, `name`, `named`)
+taking flat lists, numbers and bytes, and answering one byte frame that
+`src/mod.almd` reads (`digest`, the SHA-256 of a guest, answers its hex).
+Nothing calls back into Almide: `run_with`, `invoke_with` and `handle` take
+each question with `step` and hand its answer to the next.
 The Rust holds one `unsafe` line, `kept_load.rs`.
 
 ## License

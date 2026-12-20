@@ -8,6 +8,10 @@
 //                   "<status> <x-echo header> <body>"
 //   dial HOST PORT  connects, prints "connected"
 //   look NAME       prints the addresses NAME is told to have
+// and spec/guests/rust/, a Rust program built to a WASI 0.2 component
+// (connect.wasm; CI builds it too):
+//   connect IP PORT connects with a timeout, prints "connected" or
+//                   "not connected: <the error's kind>"
 // The far end is spec/guests/server.py on 127.0.0.1, which echoes the
 // x-secret header it was sent in an x-echo header and in its body.
 import fs
@@ -254,4 +258,61 @@ test "a prepared guest's slot is held while its policy answers, and the deadline
   assert_eq(ended(invoked(g, { ...CLOSED, request: slow })!), "past its deadline")
   // And the slot is free again.
   assert_eq(ended(invoked(g, CLOSED)!), "exited 1")
+}
+
+// ── A Rust guest's connect: WASI 0.2, through wasi-libc ──
+
+effect fn rust_guest() -> Bytes = {
+  let file = "spec/guests/rust/connect.wasm"
+  guard fs.exists(file) else err("${file} is not built: build spec/guests/rust with `cargo build --release --target wasm32-wasip2` and copy target/wasm32-wasip2/release/connect.wasm there first")
+  fs.read_bytes(file)!
+}
+
+effect fn invoked_connect(port: Int, policy: wasmhost.GuestPolicy) -> wasmhost.GuestRun = {
+  let g = match wasmhost.prepare(rust_guest()!, wasmhost.GuestCommand { args: ["connect", "127.0.0.1", int.to_string(port)], capture: 4096 }, 1)! {
+    Ready(g) => g,
+    DoesNotFit(why) => err("the connect guest does not fit the pool: ${why}"),
+  }
+  invoked(g, policy)!
+}
+
+// wasi-libc's connect with a timeout polls the connect once and takes "not
+// yet" as a connection in progress; the policy's answer must be in by then,
+// or a refused connect reads as one made.
+test "a connect the policy refuses fails in a Rust guest, run_with and invoke_with alike, and one it allows connects" {
+  let (child, port) = server()!
+  var asked: List[String] = []
+  let allow: effect (String, String, Int) -> wasmhost.GuestSocket = (used, address, p) => {
+    asked = asked + ["${used} ${address}:${int.to_string(p)}"]
+    Allow
+  }
+  let deny_connect: effect (String, String, Int) -> wasmhost.GuestSocket = (used, address, p) => {
+    asked = asked + ["${used} ${address}:${int.to_string(p)}"]
+    if used == "TcpConnect" then Deny else Allow
+  }
+  let deny_bind: effect (String, String, Int) -> wasmhost.GuestSocket = (used, address, p) => {
+    asked = asked + ["${used} ${address}:${int.to_string(p)}"]
+    Deny
+  }
+  let args = ["connect", "127.0.0.1", int.to_string(port)]
+  let allowed = wasmhost.run_with(rust_guest()!, wasmhost.GuestCommand { args: args, capture: 4096 }, { ...CLOSED, sockets: true, socket: allow })!
+  assert_eq(said(allowed.stdout), "connected")
+  assert_eq(ended(allowed), "exited 0")
+  assert_eq(asked, ["TcpBind 0.0.0.0:0", "TcpConnect 127.0.0.1:${int.to_string(port)}"])
+  asked = []
+  let refused = wasmhost.run_with(rust_guest()!, wasmhost.GuestCommand { args: args, capture: 4096 }, { ...CLOSED, sockets: true, socket: deny_connect })!
+  assert_eq(said(refused.stdout), "not connected: permission denied")
+  assert_eq(ended(refused), "exited 1")
+  assert_eq(asked, ["TcpBind 0.0.0.0:0", "TcpConnect 127.0.0.1:${int.to_string(port)}"])
+  // A refused implicit bind is the last question.
+  asked = []
+  let unbound = wasmhost.run_with(rust_guest()!, wasmhost.GuestCommand { args: args, capture: 4096 }, { ...CLOSED, sockets: true, socket: deny_bind })!
+  assert_eq(said(unbound.stdout), "not connected: permission denied")
+  assert_eq(asked, ["TcpBind 0.0.0.0:0"])
+  // The same through a prepared guest, polled on this thread.
+  assert_eq(said(invoked_connect(port, { ...CLOSED, sockets: true, socket: allow })!.stdout), "connected")
+  let invoked_refused = invoked_connect(port, { ...CLOSED, sockets: true, socket: deny_connect })!
+  assert_eq(said(invoked_refused.stdout), "not connected: permission denied")
+  assert_eq(ended(invoked_refused), "exited 1")
+  let _ = process.stop(child, 100)
 }
