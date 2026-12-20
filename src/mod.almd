@@ -17,11 +17,10 @@
 // own server.
 //
 // Everything that decides is here: what each field means, whether the
-// settings are valid, the digest a compiled guest is found again by, what an
-// ending is, and how each of a guest's questions reads and is answered.
-// native/wasmhost_engine.rs only makes the wasmtime calls.
+// settings are valid, what an ending is, and how each of a guest's questions
+// reads and is answered. native/wasmhost_engine.rs only makes the wasmtime
+// calls, and computes the SHA-256 a compiled guest is found again by.
 import fs
-import hash
 import hex
 import io
 
@@ -212,7 +211,7 @@ effect fn run(wasm: Bytes, c: GuestCommand) -> Result[GuestRun, String] = {
   if c.capture == 0 then io.print("") else ()
   let f = __engine_run(
     wasm,
-    hash.sha256_hex(wasm),
+    __engine_digest(wasm),
     c.args,
     names(env_of(c)),
     values(env_of(c)),
@@ -274,7 +273,7 @@ effect fn run_with(wasm: Bytes, c: GuestCommand, policy: GuestPolicy) -> Result[
   if c.capture == 0 then io.print("") else ()
   let started = __engine_start_with(
     wasm,
-    hash.sha256_hex(wasm),
+    __engine_digest(wasm),
     c.args,
     names(env_of(c)),
     values(env_of(c)),
@@ -434,7 +433,7 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
   guard c.stdin == none and not c.inherit_stdin else err("wasmhost.prepare: a prepared guest's stdin comes with each call (GuestCall.stdin), not from its command")
   let f = __engine_prepare(
     wasm,
-    hash.sha256_hex(wasm),
+    __engine_digest(wasm),
     c.args,
     names(env_of(c)),
     values(env_of(c)),
@@ -540,7 +539,7 @@ effect fn prepare_handler(wasm: Bytes, c: GuestCommand, slots: Int, reuse: Bool)
   guard c.stdin == none and not c.inherit_stdin else err("wasmhost.prepare_handler: a handler has no stdin; its request comes with each call to handle")
   let f = __engine_prepare_handler(
     wasm,
-    hash.sha256_hex(wasm),
+    __engine_digest(wasm),
     c.args,
     names(env_of(c)),
     values(env_of(c)),
@@ -735,6 +734,11 @@ local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
 // Running a guest is the Wasm capability: a guest reaches what its command
 // and its policy open to it. A run with a network also sends what its
 // policy forwards (Net.fetch).
+
+// The SHA-256 of a guest, in lowercase hex: sha2's, which uses the
+// processor's SHA instructions where it has them.
+@extern(rust, "wasmhost_engine", "digest")
+local fn __engine_digest(wasm: Bytes) -> String = _
 
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "run")

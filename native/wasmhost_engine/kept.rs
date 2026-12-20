@@ -237,15 +237,26 @@ mod kept {
     }
 
     impl Sum {
-        /// Adds `bytes`. Only the last piece may be no multiple of 32.
+        /// Adds `bytes`. Only the last piece may be no multiple of 32: its
+        /// last block is padded with zeros.
         pub fn add(&mut self, bytes: &[u8]) {
             self.length += bytes.len() as u64;
-            for block in bytes.chunks(32) {
-                let mut words = [0; 32];
-                words[..block.len()].copy_from_slice(block);
-                for (lane, word) in self.lanes.iter_mut().zip(words.chunks_exact(8)) {
-                    *lane = mix(*lane, word.iter().rev().fold(0, |n, byte| n << 8 | u64::from(*byte)));
-                }
+            let (blocks, rest) = bytes.as_chunks::<32>();
+            for block in blocks {
+                self.block(block);
+            }
+            if !rest.is_empty() {
+                let mut padded = [0; 32];
+                padded[..rest.len()].copy_from_slice(rest);
+                self.block(&padded);
+            }
+        }
+
+        /// One block: each lane takes its word, read little-endian.
+        fn block(&mut self, block: &[u8; 32]) {
+            let (words, _) = block.as_chunks::<8>();
+            for (lane, word) in self.lanes.iter_mut().zip(words) {
+                *lane = mix(*lane, u64::from_le_bytes(*word));
             }
         }
 

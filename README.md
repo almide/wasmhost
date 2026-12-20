@@ -75,9 +75,9 @@ type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool 
   from its instantiation to its end. Compiling and linking are before it and
   not counted, nor what the host does for the guest on other threads (a
   request `run_with` sends on, say). `run` and `invoke` run the guest on the
-  calling thread; `run_with` on a thread of its own, for this. `invoke_with`
-  and `handle` run it on the calling thread between the policy's answers,
-  and count only that: the policy's own time is not the guest's.
+  calling thread. `run_with`, `invoke_with` and `handle` run it on the
+  calling thread between the policy's answers, and count only that: the
+  policy's own time is not the guest's.
 - `memory_peak_bytes`: the most linear memory the guest held at once, in
   bytes: what its memories were granted, summed, which is their peak, since a
   linear memory never shrinks. Tables, stacks and what the host holds are not
@@ -404,21 +404,22 @@ be.
 
 | | |
 |---|---|
-| `src/mod.almd` | the API, the checks of a command, `Preopen`, the digest, what an ending means, and how each of a guest's questions reads and is answered |
+| `src/mod.almd` | the API, the checks of a command, `Preopen`, what an ending means, and how each of a guest's questions reads and is answered |
 | `native/wasmhost_engine.rs` | the wasmtime calls only: engines, compiling, linking WASI and `wasi:http`, a store under its limits, a run, a run with a network taken one question at a time, the pool, a handler's requests |
 | `native/wasmhost_engine/` | included by it: `binds.rs`, `net.rs` (lookups, outgoing requests, sending), `replace.rs`, `frame.rs` (a question and its answer as bytes), `usage.rs` (what a run used), `kept.rs` and `kept_load.rs` (compiled code on disk), `tls_offer.rs` (Almide's `http` TLS offer, copied), `handler.rs` (a `wasi:http` handler, one request at a time) |
 | `spec/` | the tests above |
 | `review/` | `native.toml`, the review record; the rest is provenance from almide/almide's `docs/wasmhost-package/` |
 | `ci/` | a program granted as above, and one that tries to forge a `Preopen`, a `Guest` and a `Handler` |
 
-The Almide side is 781 lines (`src/mod.almd`); the Rust side is 1,318
-(`native/wasmhost_engine.rs`) and 1,928 included from
-`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with eleven entry
-points (`run`, `start_with`, `step`, `prepare`, `invoke`, `invoke_with`,
-`prepare_handler`, `handle`, `stop_handler`, `name`, `named`) taking flat
-lists, numbers and bytes, and answering one byte frame that `src/mod.almd`
-reads. Nothing calls back into Almide: `run_with`, `invoke_with` and
-`handle` take each question with `step` and hand its answer to the next.
+The Almide side is 785 lines (`src/mod.almd`); the Rust side is 1,291
+(`native/wasmhost_engine.rs`) and 2,004 included from
+`native/wasmhost_engine/` (236 of them `tls_offer.rs`), with twelve entry
+points (`digest`, `run`, `start_with`, `step`, `prepare`, `invoke`,
+`invoke_with`, `prepare_handler`, `handle`, `stop_handler`, `name`, `named`)
+taking flat lists, numbers and bytes, and answering one byte frame that
+`src/mod.almd` reads (`digest`, the SHA-256 of a guest, answers its hex).
+Nothing calls back into Almide: `run_with`, `invoke_with` and `handle` take
+each question with `step` and hand its answer to the next.
 The Rust holds one `unsafe` line, `kept_load.rs`.
 
 ## License

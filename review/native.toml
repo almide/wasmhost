@@ -16,9 +16,13 @@
 #   wasmtime-wasi-http's handler answers a response on (a crate that engine
 #   already linked). handler.rs serves a wasi:http handler through
 #   wasmtime-wasi-http's own handler::Prepared, one request at a time, the
-#   request handed in by the program. Its one `unsafe` is the code loader,
-#   with the owner's ruling of 2026-12-10 (runtime-unsafe-allowlist.toml);
-#   invoke_with and the handler add none.
+#   request handed in by the program. A run start_with starts is polled by
+#   `step` on the program's thread, as invoke_with's is, and starts no
+#   thread; a WASI 0.2 connect's address checks are asked before its start
+#   returns (binds.rs). digest is sha2's SHA-256 of the bytes it is given.
+#   Its one `unsafe` is the code loader, with the owner's ruling of
+#   2026-12-10 (runtime-unsafe-allowlist.toml); invoke_with, the handler,
+#   the connect and digest add none.
 # - contained: run, prepare, invoke, prepare_handler, stop_handler, name and
 #   named reach only what Wasm covers: a guest reaches what its command opens
 #   to it (its arguments, its environment, its stdin, this process's stdout
@@ -29,14 +33,20 @@
 #   names its policy allows the guest (Wasm), and the requests its policy
 #   forwards, which the engine sends to the addresses the policy gives
 #   (Net.fetch). Nothing listens: the program's own server takes a handler's
-#   connections. Nothing else is reached.
+#   connections. digest reaches nothing: it hashes the bytes it is given.
+#   Nothing else is reached.
 #
 # The record is not signed yet: `--profile critical` admits it only once a
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:LHLpIJu4s6G0XvcqRshB3QDdhVvdZUom5dA0/Bs0zTA="
+native_tree = "h1:ZQf2xmhBzyC40jCRQxswM2TJqpnAZ4fbMgXcL34eK2Y="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_digest"
+decl = "sha256:e46e2669f2d659bf932d9bc7c4fee19c265ae8525c1329e3507cb6c260510e79"
 
 [[fn]]
 file = "src/mod.almd"
