@@ -290,6 +290,51 @@ fn compile(engine: &Engine, bytes: &[u8]) -> Result<Code, String> {
     }
 }
 
+// ── Driving a run ──────────────────────────────────────────────────────────
+
+/// What a run's future is polled on. `Own`: a runtime of the run's own, with
+/// no thread: its sockets and timers are driven while the run is polled, on
+/// the thread that polls it, and between polls nothing of the run moves.
+/// wasmtime-wasi's shared runtime, which `Shared` polls on, starts a worker
+/// thread for each processor the first time it is entered, and wakes the
+/// polling thread from one of them for each socket the guest waits on: for a
+/// run that ends, that is most of what it costs to start and to wait. Runs
+/// of a prepared guest, many at once, stay on the shared one.
+enum Driver {
+    Own(Option<tokio::runtime::Runtime>),
+    Shared,
+}
+
+impl Driver {
+    /// A runtime of its own, or the shared one when none can be made.
+    fn own() -> Driver {
+        match tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() {
+            Ok(runtime) => Driver::Own(Some(runtime)),
+            Err(_) => Driver::Shared,
+        }
+    }
+
+    fn block_on<F: Future>(&self, run: F) -> F::Output {
+        match self {
+            Driver::Own(Some(runtime)) => runtime.block_on(run),
+            _ => wasmtime_wasi::runtime::in_tokio(run),
+        }
+    }
+}
+
+impl Drop for Driver {
+    /// A task the run left behind (a read of this process's stdin a guest
+    /// that ended never finished, say) is not waited for, as the shared
+    /// runtime would not wait for it either.
+    fn drop(&mut self) {
+        if let Driver::Own(runtime) = self {
+            if let Some(runtime) = runtime.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+}
+
 /// A few kinds of guest at most are run by one process; the cache is
 /// emptied before it holds more than this many.
 const KEPT: usize = 32;
@@ -838,7 +883,7 @@ pub fn run(
     };
     let deadline = Deadline::arm(settings.timeout_ms);
     let usage = Usage::new();
-    let reached = wasmtime_wasi::runtime::in_tokio(run_linked(&engine, &linked, given, &settings, deadline, &usage));
+    let reached = Driver::own().block_on(run_linked(&engine, &linked, given, &settings, deadline, &usage));
     end_frame(reached, capture.as_ref(), usage.used())
 }
 
@@ -846,14 +891,19 @@ pub fn run(
 
 /// A run started by `start_with`, `invoke_with` or `handle` and not yet
 /// ended: the guest's future, polled by `step` on the thread that calls it
-/// until the guest asks a question or ends. Dropping it stops the run. Between steps nothing of the guest runs; what the
-/// runtime's own threads carry for it (a request sent on, say) goes on.
+/// until the guest asks a question or ends. Dropping it stops the run.
+/// Between steps nothing of the guest runs. A run of `start_with` is driven
+/// on a runtime of its own (`Driver`), so nothing of it moves between steps,
+/// a request sent on included; for the others, what the shared runtime's
+/// threads carry for it goes on.
 struct PolledRun {
     future: Pin<Box<dyn Future<Output = Vec<u8>> + Send>>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
     // Kept so that `rx` is never closed while the future lives.
     _tx: tokio::sync::mpsc::UnboundedSender<Message>,
     usage: Arc<Usage>,
+    // Dropped after `future`, whose sockets and timers it drives.
+    driver: Driver,
 }
 
 /// A run the program takes the steps of.
@@ -884,9 +934,9 @@ impl PolledRun {
     /// Polls the guest on this thread until it asks a question or ends. The
     /// CPU time of this thread while it does is the guest's.
     fn poll(&mut self) -> Said {
-        let PolledRun { future, rx, usage, .. } = self;
+        let PolledRun { future, rx, usage, driver, .. } = self;
         usage.step_begins();
-        let said = wasmtime_wasi::runtime::in_tokio(async {
+        let said = driver.block_on(async {
             tokio::select! {
                 biased;
                 asked = rx.recv() => match asked {
@@ -952,7 +1002,7 @@ pub fn start_with(
         let reached = run_linked(&engine, &linked, given, &settings, deadline, &measured).await;
         end_frame(reached, capture.as_ref(), measured.used())
     });
-    register_run(PolledRun { future, rx, _tx: tx, usage })
+    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::own() })
 }
 
 /// Gives the run `handle` the answer to the question it last asked (none for
@@ -1135,7 +1185,7 @@ pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: 
         let reached = run_linked(engine, linked, given, settings, deadline, &measured).await;
         end_frame(reached, capture.as_ref(), measured.used())
     });
-    register_run(PolledRun { future, rx, _tx: tx, usage })
+    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::Shared })
 }
 
 include!("wasmhost_engine/handler.rs");
@@ -1240,7 +1290,7 @@ pub fn handle(
         }
         served_frame(served, capture.as_ref(), used)
     });
-    register_run(PolledRun { future, rx, _tx: tx, usage })
+    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::Shared })
 }
 
 /// Takes the handler prepared as `handle` away: no request starts through it
