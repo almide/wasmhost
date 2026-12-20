@@ -35,7 +35,7 @@
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:MjmkFWiZrufUsrmYhU9Hf1czXE6n+6nyGo1NQvivCws="
+native_tree = "h1:LHLpIJu4s6G0XvcqRshB3QDdhVvdZUom5dA0/Bs0zTA="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
 
 [[fn]]

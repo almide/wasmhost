@@ -2,3 +2,4 @@ target/
 .almide/
 spec/guests/net/*.wasm
 spec/guests/cwd/*.wasm
+spec/guests/rust/*.wasm

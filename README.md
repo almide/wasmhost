@@ -115,6 +115,10 @@ function that fails refuses.
   name (`TcpConnect`, `TcpBind`, `TcpListen`, `TcpAccept`, `UdpBind`,
   `UdpSend`, `UdpReceive`), its address and its port, the bind wasmtime makes
   itself before a connect (`TcpBind` at `0.0.0.0` or `::`, port 0) included.
+  A WASI 0.2 guest's connect asks both before its start returns, so a refusal
+  is the connect's first answer: wasi-libc takes a connect that is not done
+  at once as one in progress, and would otherwise read a refusal that came
+  later as a connection made.
   The answer is `Deny`, `Allow`, or, for a bind the guest asks for,
   `BindAt(address, port)`: the bind is made there, and the guest is told the
   address it asked for. Without `sockets` nothing is asked and nothing opens.
@@ -377,6 +381,8 @@ for guest in fetch dial look web; do
   (cd spec/guests/net && almide build --target wasm "$guest.almd" -o "$guest.wasm")
 done
 (cd spec/guests/cwd && almide build --target wasm here.almd -o here.wasm)
+(cd spec/guests/rust && cargo build --release --target wasm32-wasip2 &&
+  cp target/wasm32-wasip2/release/connect.wasm .)
 almide test --locked spec/
 ```
 
@@ -385,7 +391,9 @@ almide test --locked spec/
 `spec/guests/cwd/here.almd`, built as above, in a working directory. `spec/network_test.almd`
 runs the Almide programs in `spec/guests/net/`, built to WASI 0.3 components
 as above, under policies, with `run_with` and `invoke_with`, against an HTTP
-server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`).
+server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`), and
+`spec/guests/rust/`, a Rust program built to a WASI 0.2 component (it needs
+the `wasm32-wasip2` target), whose connect goes through wasi-libc.
 `spec/serve_test.almd` serves `spec/guests/net/web.almd`, a `wasi:http`
 handler, with `handle`. Each of the two files with a prepared guest has a
 test that runs it 500 times and prints what a run took: not a benchmark, a
