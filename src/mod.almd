@@ -735,8 +735,8 @@ local fn finished(call: String, f: Bytes) -> Result[GuestRun, String] = {
 // and its policy open to it. A run with a network also sends what its
 // policy forwards (Net.fetch).
 
-// The SHA-256 of a guest, in lowercase hex: sha2's, which uses the
-// processor's SHA instructions where it has them.
+// The SHA-256 of a guest, in lowercase hex: ring's, which uses the
+// processor's SHA or vector instructions where it has them.
 @extern(rust, "wasmhost_engine", "digest")
 local fn __engine_digest(wasm: Bytes) -> String = _
 

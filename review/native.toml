@@ -12,14 +12,15 @@
 #   (almide/almide 678184cf97, reviewed there) without the served
 #   component, with the program's answers taken by `step` instead of called
 #   back, and the TLS offer copied verbatim; the crates are the ones that
-#   engine was built with, and futures-channel, the oneshot channel
-#   wasmtime-wasi-http's handler answers a response on (a crate that engine
-#   already linked). handler.rs serves a wasi:http handler through
+#   engine was built with, futures-channel, the oneshot channel
+#   wasmtime-wasi-http's handler answers a response on, and ring in place of
+#   sha2, for SHA-256 (crates that engine already linked; ring through
+#   rustls). handler.rs serves a wasi:http handler through
 #   wasmtime-wasi-http's own handler::Prepared, one request at a time, the
 #   request handed in by the program. A run start_with starts is polled by
 #   `step` on the program's thread, as invoke_with's is, and starts no
 #   thread; a WASI 0.2 connect's address checks are asked before its start
-#   returns (binds.rs). digest is sha2's SHA-256 of the bytes it is given.
+#   returns (binds.rs). digest is ring's SHA-256 of the bytes it is given.
 #   Its one `unsafe` is the code loader, with the owner's ruling of
 #   2026-12-10 (runtime-unsafe-allowlist.toml); invoke_with, the handler,
 #   the connect and digest add none.
@@ -40,7 +41,7 @@
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:ZQf2xmhBzyC40jCRQxswM2TJqpnAZ4fbMgXcL34eK2Y="
+native_tree = "h1:hs/oioGh6swkQD5+E7xbJkMYIdxEDa/XWjGD/j0U4I4="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
 
 [[fn]]
@@ -139,6 +140,13 @@ features = ["mlkem768"]
 default_features = false
 
 [[crate]]
+name = "ring"
+version = "0.17.14"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+features = []
+default_features = true
+
+[[crate]]
 name = "rustix"
 version = "1.1.6"
 checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
@@ -151,13 +159,6 @@ version = "0.23.49"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 features = ["logging", "ring", "std", "tls12"]
 default_features = false
-
-[[crate]]
-name = "sha2"
-version = "0.10.9"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-features = []
-default_features = true
 
 [[crate]]
 name = "tokio"

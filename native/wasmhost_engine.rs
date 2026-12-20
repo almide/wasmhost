@@ -295,11 +295,11 @@ fn compile(engine: &Engine, bytes: &[u8]) -> Result<Code, String> {
 const KEPT: usize = 32;
 
 /// The SHA-256 of a guest's bytes, as 64 lowercase hex digits: the digest
-/// its compiled code is found again by. sha2's, which uses the processor's
-/// SHA instructions where it has them.
+/// its compiled code is found again by. ring's, the assembly rustls already
+/// links, which uses the processor's SHA or vector instructions where it
+/// has them.
 pub fn digest(wasm: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(wasm).iter().map(|byte| format!("{byte:02x}")).collect()
+    ring::digest::digest(&ring::digest::SHA256, wasm).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The guest compiled for `engine`, found again by `digest` (the SHA-256 of
