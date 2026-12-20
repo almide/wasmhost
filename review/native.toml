@@ -19,7 +19,9 @@
 #   wasmtime-wasi-http's own handler::Prepared, one request at a time, the
 #   request handed in by the program. A run start_with starts is polled by
 #   `step` on the program's thread, as invoke_with's is, and starts no
-#   thread; a WASI 0.2 connect's address checks are asked before its start
+#   thread; it and a run of `run` are driven on a tokio current-thread
+#   runtime of their own rather than wasmtime-wasi's shared one, which is
+#   then never started; a WASI 0.2 connect's address checks are asked before its start
 #   returns (binds.rs). digest is ring's SHA-256 of the bytes it is given.
 #   Its one `unsafe` is the code loader, with the owner's ruling of
 #   2026-12-10 (runtime-unsafe-allowlist.toml); invoke_with, the handler,
@@ -41,7 +43,7 @@
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:hs/oioGh6swkQD5+E7xbJkMYIdxEDa/XWjGD/j0U4I4="
+native_tree = "h1:y6gVRhhM8RcjTiiNgCNI/wcvfciwPIxrMYX7xvBXpZY="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
 
 [[fn]]
