@@ -389,7 +389,30 @@ test "a prepared guest is invoked many times quickly, with and without a policy"
   }
 }
 
-test "a run with a network says what it used, its CPU time counted on the guest's own thread" {
+// Not a benchmark either: each run here instantiates the guest afresh, as a
+// program that runs one guest and ends does, with run and with run_with,
+// whose guest is polled on this thread.
+test "a guest is run many times quickly, with and without a policy" {
+  let g = guest(HELLO)!
+  let command = wasmhost.GuestCommand { capture: 1024 }
+  let runs = 300
+  let start = datetime.monotonic_ns()
+  for _ in 0..<runs {
+    let run = wasmhost.run_with(g, command, CLOSED)!
+    assert_eq(text_of(run.stdout), "hello\n")
+  }
+  let with_policy = (datetime.monotonic_ns() - start) / runs
+  let plain_start = datetime.monotonic_ns()
+  for _ in 0..<runs {
+    let _ = wasmhost.run(g, command)!
+  }
+  let plain = (datetime.monotonic_ns() - plain_start) / runs
+  println("run_with: ${int.to_string(with_policy / 1000)} us a run; run: ${int.to_string(plain / 1000)} us a run")
+  assert(with_policy < 5000000)
+  assert(plain < 5000000)
+}
+
+test "a run with a network says what it used, its CPU time counted while the guest is polled" {
   let busy = wasmhost.run_with(guest(SPIN)!, wasmhost.GuestCommand { timeout_ms: 300 }, CLOSED)!
   assert_eq(busy.ended, wasmhost.PastDeadline)
   assert(busy.usage.cpu_us > 50000)

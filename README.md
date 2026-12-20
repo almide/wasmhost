@@ -396,9 +396,11 @@ server on 127.0.0.1 (`spec/guests/server.py`, which needs `python3`), and
 the `wasm32-wasip2` target), whose connect goes through wasi-libc.
 `spec/serve_test.almd` serves `spec/guests/net/web.almd`, a `wasi:http`
 handler, with `handle`. Each of the two files with a prepared guest has a
-test that runs it 500 times and prints what a run took: not a benchmark, a
-floor far below it that catches a path a hundred times slower than it should
-be.
+test that runs it 500 times and prints what a run took, and
+`spec/wasmhost_test.almd` runs a guest 300 times each with `run` and
+`run_with`: not benchmarks, floors far below them that catch a path a
+hundred times slower than it should be (`almide test --show-output` prints
+the times).
 
 ## Layout
 
