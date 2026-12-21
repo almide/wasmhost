@@ -60,7 +60,7 @@ fn told(handled: wasmhost.GuestHandled, name: String) -> String = match handled 
     Exited(code) => "no response: exited ${int.to_string(code)}",
     PastDeadline => "no response: past its deadline",
     OutOfFuel => "no response: out of fuel",
-    Trapped(why) => "no response: trapped",
+    Trapped(_) => "no response: trapped",
   },
   HandlerBusy => "busy",
 }

@@ -316,3 +316,102 @@ test "a connect the policy refuses fails in a Rust guest, run_with and invoke_wi
   assert_eq(ended(invoked_refused), "exited 1")
   let _ = process.stop(child, 100)
 }
+
+// ── A run whose questions the program takes itself (start_with, invoke_stepped, step) ──
+
+// Steps s to its end, answering each question in this loop: a request is
+// read whole, then sent on to the echo server with a secret, which the
+// response gives back as a placeholder; every question and what became of
+// the request is written in the log the loop keeps.
+effect fn stepped(s: wasmhost.GuestStepped) -> (wasmhost.GuestInvoked, List[String]) = {
+  var log: List[String] = []
+  var next = wasmhost.step(s, none)!
+  var ended_as: wasmhost.GuestInvoked = PoolFull
+  var going = true
+  while going {
+    match next {
+      Ends(e) => {
+        ended_as = e
+        going = false
+      },
+      Asks(q) => {
+        let answer = match q {
+          AskRequest(r) => match r.body {
+            BodyNotRead => {
+              log = log + ["${r.method} ${r.host}"]
+              RequestIs(ReadBody(1024))
+            },
+            BodyRead(body) => {
+              log = log + ["body ${bytes.to_string_lossy(body)}"]
+              let kept = r.headers |> list.filter((h) => h.0 != "content-length")
+              RequestIs(Forward(wasmhost.GuestForward { addresses: ["127.0.0.1"], headers: kept + [("x-secret", "REAL-SECRET")], keep: true, replace: [(bytes.from_string("REAL-SECRET"), bytes.from_string("[secret]"))] }))
+            },
+            BodyTooLarge => RequestIs(Refuse),
+          },
+          TellSent(_, outcome) => {
+            log = log + [match outcome {
+              Received(got) => "sent ${int.to_string(got.status)} from ${got.address}",
+              NotSent(why) => "not sent: ${why}",
+            }]
+            Noted
+          },
+          AskSocket(used, _, _) => {
+            log = log + ["socket ${used}"]
+            SocketIs(Deny)
+          },
+          AskLookup(name) => {
+            log = log + ["lookup ${name}"]
+            LookupIs(none)
+          },
+        }
+        next = wasmhost.step(s, some(answer))!
+      },
+    }
+  }
+  (ended_as, log)
+}
+
+test "a run the program steps brings each question as data, and is answered as a policy answers it" {
+  let (child, port) = server()!
+  let url = "http://server.test:${int.to_string(port)}/echo"
+  let (started, log) = stepped(wasmhost.start_with(guest("fetch")!, wasmhost.GuestCommand { args: ["fetch", url], capture: 4096 }, false, false)!)!
+  match started {
+    Finished(run) => {
+      assert_eq(ended(run), "exited 0")
+      assert_eq(said(run.stdout), "200 [secret] echo payload secret=[secret] guest=1")
+    },
+    PoolFull => assert(false),
+  }
+  assert_eq(log, ["POST server.test", "body payload", "sent 200 from 127.0.0.1"])
+  // A prepared guest is stepped the same way, each run its own.
+  let g = prepared_fetch(url, 0, 1)!
+  for _ in 0..<2 {
+    let (invoked_as, again) = stepped(wasmhost.invoke_stepped(g, wasmhost.GuestCall {}, false, false)!)!
+    match invoked_as {
+      Finished(run) => assert_eq(said(run.stdout), "200 [secret] echo payload secret=[secret] guest=1"),
+      PoolFull => assert(false),
+    }
+    assert_eq(again, log)
+  }
+  let _ = process.stop(child, 100)
+}
+
+test "a stepped run of a prepared guest whose slots are all in use ends at once, and nothing of it runs" {
+  let g = prepared_fetch("http://answer.test/", 0, 1)!
+  let first = wasmhost.invoke_stepped(g, wasmhost.GuestCall {}, false, false)!
+  // The first run holds the one slot until it ends.
+  match wasmhost.step(first, none)! {
+    Asks(AskRequest(_)) => (),
+    _ => assert(false),
+  }
+  let (second, log) = stepped(wasmhost.invoke_stepped(g, wasmhost.GuestCall {}, false, false)!)!
+  match second {
+    PoolFull => (),
+    Finished(_) => assert(false),
+  }
+  assert_eq(log, [])
+  match wasmhost.step(first, some(RequestIs(Answer(wasmhost.GuestResponse { status: 203, headers: [("x-echo", "policy")], body: bytes.from_string("from the policy") }))))! {
+    Ends(Finished(run)) => assert_eq(said(run.stdout), "203 policy from the policy"),
+    _ => assert(false),
+  }
+}

@@ -168,6 +168,41 @@ nothing crosses a thread, so a question costs what the policy does. Its slot
 is held until it ends, the time its policy takes included, and its deadline
 counts that time too.
 
+## A run whose questions the program takes itself
+
+`run_with` and `invoke_with` answer each question with a `GuestPolicy`'s
+functions. A program can take the questions as data instead, and answer them
+in a loop of its own: `start_with(wasm, c, sockets, lookups)` starts a guest as
+`run_with` does, `invoke_stepped(guest, call, sockets, lookups)` a prepared
+one as `invoke_with` does, and `step(run, answer)` runs it on, on the calling
+thread, to its next question (`Asks`) or its end (`Ends`). The answer to each
+question is given with the next `step`; the first `step` is given `none`.
+
+What the program learns from one question to the next is then the loop's own
+variables. A policy's functions are closures, and a closure that keeps state
+closes over a `var`: an http server's handler may reach no such `var` (Almide's
+E008), so a program that runs guests from its handlers steps them.
+
+```almide
+let run = wasmhost.start_with(wasm, command, true, true)!
+var next = wasmhost.step(run, none)!
+var going = true
+while going {
+  match next {
+    Ends(_) => { going = false },
+    Asks(q) => {
+      let answer = match q {
+        AskSocket(_, _, _) => SocketIs(Deny),
+        AskLookup(_) => LookupIs(none),
+        AskRequest(_) => RequestIs(Refuse),
+        TellSent(_, _) => Noted,
+      }
+      next = wasmhost.step(run, some(answer))!
+    },
+  }
+}
+```
+
 ## Serving a wasi:http handler
 
 The program's own server takes the connection and reads the request (Almide's
@@ -300,6 +335,15 @@ effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String]
 effect fn invoke_with(g: Guest, call: GuestCall, policy: GuestPolicy) -> Result[GuestInvoked, String]
 effect fn name_guest(g: Guest, name: String) -> Unit
 effect fn guest_named(name: String) -> Guest?
+
+mod type GuestStepped
+type GuestQuestion = | AskSocket(String, String, Int) | AskLookup(String) | AskRequest(GuestRequest) | TellSent(GuestRequest, GuestSent)
+type GuestAnswer = | SocketIs(GuestSocket) | LookupIs(List[String]?) | RequestIs(GuestReply) | Noted
+type GuestStep = | Asks(GuestQuestion) | Ends(GuestInvoked)
+
+effect fn start_with(wasm: Bytes, c: GuestCommand, sockets: Bool, lookups: Bool) -> Result[GuestStepped, String]
+effect fn invoke_stepped(g: Guest, call: GuestCall, sockets: Bool, lookups: Bool) -> Result[GuestStepped, String]
+effect fn step(s: GuestStepped, answer: GuestAnswer?) -> Result[GuestStep, String]
 
 mod type Handler
 type HandlerRequest = { method: String, target: String, headers: List[(String, String)] = [], body: Bytes, authority: String = "" }
