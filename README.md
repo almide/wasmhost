@@ -74,7 +74,8 @@ type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool 
 - `cpu_us`: the CPU time of the thread that ran the guest, in microseconds,
   from its instantiation to its end. Compiling and linking are before it and
   not counted, nor what the host does for the guest on other threads. `run`
-  and `invoke` run the guest on the calling thread. `run_with`, `invoke_with`
+  and `invoke` run the guest on one thread, the calling one unless an `invoke`
+  waited for its turn. `run_with`, `invoke_with`
   and `handle` run it on the calling thread between the policy's answers,
   and count only that: the policy's own time is not the guest's. `run` and
   `run_with` drive the guest's sockets and timers on that thread too, with
@@ -365,8 +366,13 @@ directories at one guest path, a `workdir` that is not absolute or with a
 `PWD` in `env`), or a directory that cannot be opened.
 
 `prepare` compiles and links a guest once, for wasmtime's pooling allocator,
-and `invoke` runs it in a fresh instance each time, on the calling thread,
-with the stdin and the extra environment of that call, and no network. At
+and `invoke` runs it in a fresh instance each time, with the stdin and the
+extra environment of that call, and no network. As many runs of prepared
+guests go on at once as there are cores: one that finds no turn free waits
+for one, and an `invoke` that waited is run on a thread of wasmhost's own
+rather than the calling one, so a server that hands each request to a thread
+of its own keeps its cores on the runs. A run with no deadline holds up no
+other for longer than about 10 ms. At
 most `slots` run at once (`0`: as many as the pool holds); past that `invoke`
 answers `PoolFull` and runs nothing. A guest the pool cannot hold (a 64-bit
 memory, say) is `DoesNotFit`, and can still be run with `run`. Only `prepare`

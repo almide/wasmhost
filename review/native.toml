@@ -22,7 +22,11 @@
 #   thread; it and a run of `run` are driven on a tokio current-thread
 #   runtime of their own rather than wasmtime-wasi's shared one, which is
 #   then never started; a WASI 0.2 connect's address checks are asked before its start
-#   returns (binds.rs). digest is ring's SHA-256 of the bytes it is given.
+#   returns (binds.rs). A run of a prepared guest (invoke, invoke_with) goes on
+#   when its turn comes, one run per core, with one more let in when none has
+#   started or ended for 10 ms (Turns); an invoke that waits is run by one of
+#   the runner threads those runs start, which stay for the next.
+#   digest is ring's SHA-256 of the bytes it is given.
 #   Its one `unsafe` is the code loader, with the owner's ruling of
 #   2026-12-10 (runtime-unsafe-allowlist.toml); invoke_with, the handler,
 #   the connect and digest add none.
@@ -43,7 +47,7 @@
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:y6gVRhhM8RcjTiiNgCNI/wcvfciwPIxrMYX7xvBXpZY="
+native_tree = "h1:TIBthBFvYGzP5P9t24WoN6uRXpHXZht6U6N+EFZDb7Y="
 native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
 
 [[fn]]

@@ -360,6 +360,27 @@ test "a prepared guest invoked from several threads at once runs each call with 
   }
 }
 
+test "more runs than cores go on in turn, and one that never ends holds up no other" {
+  // More spinning runs than any machine here has cores, each ending at its
+  // deadline of 1.5 s, and echo runs asked for beside them.
+  match (wasmhost.prepare(guest(SPIN)!, wasmhost.GuestCommand { timeout_ms: 1500 }, 0)!, wasmhost.prepare(guest(ECHO)!, wasmhost.GuestCommand { capture: 1024 }, 0)!) {
+    (Ready(spin), Ready(echo)) => {
+      let got = fan.map(list.range(0, 40), (i) => {
+        let began = datetime.monotonic_ns()
+        let ran = if i < 32 then wasmhost.invoke(spin, wasmhost.GuestCall {})! else wasmhost.invoke(echo, wasmhost.GuestCall { stdin: some(bytes.from_string("in ${int.to_string(i)}")) })!
+        let took_ms = (datetime.monotonic_ns() - began) / 1000000
+        ok(match ran {
+          Finished(run) if i < 32 => if run.ended == wasmhost.PastDeadline then "stopped" else "ended",
+          Finished(run) => if took_ms < 1200 then text_of(run.stdout) else "held up for ${int.to_string(took_ms)} ms",
+          PoolFull => "pool full",
+        })
+      })!
+      assert_eq(got, list.range(0, 40) |> list.map((i) => if i < 32 then "stopped" else "in ${int.to_string(i)}"))
+    },
+    _ => assert(false),
+  }
+}
+
 // Not a benchmark: a floor far below what a prepared guest takes, so a run
 // that started a thread, compiled or linked each time would still pass, and
 // one that is a hundred times slower than it should be would not.

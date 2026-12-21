@@ -53,6 +53,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
@@ -904,6 +905,8 @@ struct PolledRun {
     usage: Arc<Usage>,
     // Dropped after `future`, whose sockets and timers it drives.
     driver: Driver,
+    // A prepared guest's turn (`Turn`), held until the run is dropped.
+    _turn: Option<Turn>,
 }
 
 /// A run the program takes the steps of.
@@ -1002,7 +1005,7 @@ pub fn start_with(
         let reached = run_linked(&engine, &linked, given, &settings, deadline, &measured).await;
         end_frame(reached, capture.as_ref(), measured.used())
     });
-    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::own() })
+    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::own(), _turn: None })
 }
 
 /// Gives the run `handle` the answer to the question it last asked (none for
@@ -1101,6 +1104,248 @@ pub fn prepare(
     frame(READY, handle, "", &[], &[])
 }
 
+// ── Which runs of prepared guests go on at once ─────────────────────────────
+//
+// One for each core: as many runs as cores keep the cores busy without more
+// threads than cores competing for them. A program's server may hand each
+// request to a thread of its own, and with a run on every one of them the
+// runs took each other's processor time and waited for each other in the
+// kernel, which holds the process's memory map while a pool slot's pages are
+// opened and taken back: 32 at a time served 7 to 10% fewer requests a second
+// of a 64 KiB SHA-256 guest than 8 at a time (GCE t2a, 8 cores).
+//
+// A run with a turn free runs on the thread that asked for it. One without
+// is handed to a runner thread, which takes the next run as soon as it has
+// ended one, so its processor's caches stay warm and no thread is woken
+// between runs; the thread that asked waits for the answer. A run stepped by
+// the program (`invoke_with`) runs on the program's thread, and waits there
+// for its turn.
+//
+// A run with no deadline may run for as long as it likes, and every turn may
+// be taken by one. So a run that has waited `STALL` while none has started or
+// ended is let in besides: a run is held up by about one `STALL`, not by the
+// runs before it.
+
+const STALL: Duration = Duration::from_millis(10);
+
+/// A whole run, given the runtime it is polled on (none: the shared one).
+type Job = Box<dyn FnOnce(Option<&tokio::runtime::Runtime>) -> Vec<u8> + Send>;
+
+/// What waits for a turn: a run, and where its frame is sent; or a thread
+/// that runs a guest itself, told here when it may.
+enum Queued {
+    Run(Job, SyncSender<Vec<u8>>),
+    Turn(SyncSender<()>),
+}
+
+struct Turns {
+    running: usize,
+    /// When a run last started or ended.
+    moved: Instant,
+    waiting: VecDeque<(u64, Queued)>,
+    next: u64,
+    /// The runner threads with nothing to run, the last to end first.
+    idle: Vec<Sender<(Job, SyncSender<Vec<u8>>)>>,
+}
+
+impl Turns {
+    fn lock() -> std::sync::MutexGuard<'static, Turns> {
+        static TURNS: LazyLock<Mutex<Turns>> =
+            LazyLock::new(|| Mutex::new(Turns { running: 0, moved: Instant::now(), waiting: VecDeque::new(), next: 0, idle: Vec::new() }));
+        TURNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cores() -> usize {
+        static CORES: LazyLock<usize> = LazyLock::new(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        *CORES
+    }
+
+    /// Takes a turn when one is free.
+    fn take_free(&mut self) -> bool {
+        let free = self.running < Turns::cores();
+        if free {
+            self.running += 1;
+            self.moved = Instant::now();
+        }
+        free
+    }
+
+    fn wait(&mut self, queued: Queued) -> u64 {
+        self.next += 1;
+        self.waiting.push_back((self.next, queued));
+        self.next
+    }
+
+    /// Lets in, besides the runs that have a turn, one that waited while no
+    /// run started or ended for `STALL`; none when it has its turn already or
+    /// others moved.
+    fn let_in(id: u64) -> Option<Queued> {
+        let mut turns = Turns::lock();
+        if turns.moved.elapsed() < STALL {
+            return None;
+        }
+        let at = turns.waiting.iter().position(|(waiting, _)| *waiting == id)?;
+        turns.running += 1;
+        turns.moved = Instant::now();
+        turns.waiting.remove(at).map(|(_, queued)| queued)
+    }
+
+    /// A run ended: its turn goes to the one that has waited longest, or
+    /// back.
+    fn give_back() {
+        let mut turns = Turns::lock();
+        turns.moved = Instant::now();
+        match turns.waiting.pop_front() {
+            None => turns.running = turns.running.saturating_sub(1),
+            Some((_, Queued::Turn(granted))) => {
+                drop(turns);
+                if granted.send(()).is_err() {
+                    Turns::give_back();
+                }
+            }
+            Some((_, Queued::Run(job, answer))) => {
+                let runner = turns.idle.pop();
+                drop(turns);
+                run_on(runner, job, answer);
+            }
+        }
+    }
+}
+
+/// Hands a run, with its turn, to an idle runner thread, or to a new one.
+fn run_on(runner: Option<Sender<(Job, SyncSender<Vec<u8>>)>>, job: Job, answer: SyncSender<Vec<u8>>) {
+    let kept = match runner {
+        Some(runner) => runner.send((job, answer)).err().map(|lost| lost.0),
+        None => Some((job, answer)),
+    };
+    let Some(first) = kept else { return };
+    if std::thread::Builder::new().name("wasmhost-run".into()).spawn(move || run_queue(first)).is_err() {
+        Turns::give_back();
+    }
+}
+
+/// A runner thread: runs what it is handed, then what waits, one after
+/// another, and is idle when nothing does.
+fn run_queue(first: (Job, SyncSender<Vec<u8>>)) {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().ok();
+    let (me, handed) = std::sync::mpsc::channel();
+    let mut next = Some(first);
+    loop {
+        let (job, answer) = match next.take() {
+            Some(first) => first,
+            None => match handed.recv() {
+                Ok(run) => run,
+                Err(_) => return,
+            },
+        };
+        let runtime = runtime.as_ref();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(runtime))).unwrap_or_else(|_| not_started("the run was lost".to_string()));
+        let mut turns = Turns::lock();
+        turns.moved = Instant::now();
+        let granted = match turns.waiting.pop_front() {
+            Some((_, Queued::Run(job, answer))) => {
+                next = Some((job, answer));
+                None
+            }
+            Some((_, Queued::Turn(granted))) => {
+                turns.idle.push(me.clone());
+                Some(granted)
+            }
+            None => {
+                turns.running = turns.running.saturating_sub(1);
+                turns.idle.push(me.clone());
+                None
+            }
+        };
+        drop(turns);
+        if let Some(granted) = granted {
+            if granted.send(()).is_err() {
+                Turns::give_back();
+            }
+        }
+        let _ = answer.send(ran);
+    }
+}
+
+/// A turn held by the thread that runs a guest; given back when dropped.
+struct Turn;
+
+impl Turn {
+    /// Takes a turn, waiting for one when none is free.
+    fn take() -> Turn {
+        let (granted, grant) = std::sync::mpsc::sync_channel(1);
+        let id = {
+            let mut turns = Turns::lock();
+            if turns.take_free() {
+                return Turn;
+            }
+            turns.wait(Queued::Turn(granted))
+        };
+        loop {
+            match grant.recv_timeout(STALL) {
+                Ok(()) => return Turn,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if Turns::let_in(id).is_some() {
+                        return Turn;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if Turns::lock().take_free() {
+                        return Turn;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        Turns::give_back();
+    }
+}
+
+/// Polls a run with no network on a runtime this thread keeps for such runs.
+/// Its one timer, the deadline, is then set and waited for here, where the
+/// shared runtime's would be set in a wheel every thread shares, and its
+/// thread that waits for them woken. The runtime has no file descriptor.
+fn on_this_thread<F: Future>(run: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: Option<tokio::runtime::Runtime> = tokio::runtime::Builder::new_current_thread().enable_time().build().ok();
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return wasmtime_wasi::runtime::in_tokio(run);
+    }
+    RUNTIME.with(|runtime| match runtime {
+        Some(runtime) => runtime.block_on(run),
+        None => wasmtime_wasi::runtime::in_tokio(run),
+    })
+}
+
+/// Runs `job` when its turn comes: here when one is free, else on a runner
+/// thread (or here after all, when no run has moved for `STALL`).
+fn run_in_turn(job: Job) -> Vec<u8> {
+    if Turns::lock().take_free() {
+        let _turn = Turn;
+        return job(None);
+    }
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    let id = Turns::lock().wait(Queued::Run(job, answer));
+    loop {
+        match answered.recv_timeout(STALL) {
+            Ok(ran) => return ran,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(Queued::Run(job, _)) = Turns::let_in(id) {
+                    let _turn = Turn;
+                    return job(None);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return not_started("the run was lost".to_string()),
+        }
+    }
+}
+
 /// What holds a count of its runs, up to its number of slots.
 trait Slotted {
     fn counted(&self) -> (&AtomicUsize, usize);
@@ -1145,18 +1390,26 @@ fn prepared(handle: i64) -> Option<Arc<Prepared>> {
 pub fn invoke(handle: i64, stdin: &[u8], env_names: &[String], env_values: &[String]) -> Vec<u8> {
     let Some(prepared) = prepared(handle) else { return not_started("no guest is prepared under this handle".to_string()) };
     let Some(slot) = Slot::take(prepared) else { return frame(POOL_FULL, 0, "", &[], &[]) };
-    let Prepared { engine, linked, settings, .. } = &*slot.0;
-    let capture = capture_of(settings);
-    let mut given = match given(settings, Input::Given(stdin.to_vec()), capture.as_ref(), None, None) {
-        Ok(given) => given,
-        Err(why) => return not_started(why),
-    };
-    for (name, value) in env_names.iter().zip(env_values) {
-        given.wasi.env(name, value);
-    }
-    let usage = Usage::new();
-    let reached = wasmtime_wasi::runtime::in_tokio(run_linked(engine, linked, given, settings, Deadline::arm(settings.timeout_ms), &usage));
-    end_frame(reached, capture.as_ref(), usage.used())
+    let stdin = stdin.to_vec();
+    let env: Vec<(String, String)> = env_names.iter().cloned().zip(env_values.iter().cloned()).collect();
+    run_in_turn(Box::new(move |runtime| {
+        let Prepared { engine, linked, settings, .. } = &*slot.0;
+        let capture = capture_of(settings);
+        let mut given = match given(settings, Input::Given(stdin), capture.as_ref(), None, None) {
+            Ok(given) => given,
+            Err(why) => return not_started(why),
+        };
+        for (name, value) in &env {
+            given.wasi.env(name, value);
+        }
+        let usage = Usage::new();
+        let run = run_linked(engine, linked, given, settings, Deadline::arm(settings.timeout_ms), &usage);
+        let reached = match runtime {
+            Some(runtime) => runtime.block_on(run),
+            None => on_this_thread(run),
+        };
+        end_frame(reached, capture.as_ref(), usage.used())
+    }))
 }
 
 /// Starts the guest prepared as `handle` in a fresh instance, as `invoke`
@@ -1179,13 +1432,14 @@ pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: 
     }
     let usage = Usage::polled();
     let measured = usage.clone();
+    let turn = Turn::take();
     let deadline = Deadline::arm(slot.0.settings.timeout_ms);
     let future = Box::pin(async move {
         let Prepared { engine, linked, settings, .. } = &*slot.0;
         let reached = run_linked(engine, linked, given, settings, deadline, &measured).await;
         end_frame(reached, capture.as_ref(), measured.used())
     });
-    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::Shared })
+    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::Shared, _turn: Some(turn) })
 }
 
 include!("wasmhost_engine/handler.rs");
@@ -1290,7 +1544,7 @@ pub fn handle(
         }
         served_frame(served, capture.as_ref(), used)
     });
-    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::Shared })
+    register_run(PolledRun { future, rx, _tx: tx, usage, driver: Driver::Shared, _turn: None })
 }
 
 /// Takes the handler prepared as `handle` away: no request starts through it
