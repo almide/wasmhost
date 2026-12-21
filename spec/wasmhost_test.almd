@@ -360,6 +360,20 @@ test "a prepared guest invoked from several threads at once runs each call with 
   }
 }
 
+test "a prepared guest invoked from more threads than cores runs each call with its own stdin" {
+  // Most of these wait for a turn, and each is run on the thread that asked.
+  match wasmhost.prepare(guest(ECHO)!, wasmhost.GuestCommand { capture: 1024 }, 0)! {
+    Ready(g) => {
+      let got = fan.map(list.range(0, 64), (i) => match wasmhost.invoke(g, wasmhost.GuestCall { stdin: some(bytes.from_string("in ${int.to_string(i)}")) })! {
+        Finished(run) => ok(text_of(run.stdout)),
+        PoolFull => ok("pool full"),
+      })!
+      assert_eq(got, list.range(0, 64) |> list.map((i) => "in ${int.to_string(i)}"))
+    },
+    DoesNotFit(why) => assert_eq(why, ""),
+  }
+}
+
 test "more runs than cores go on in turn, and one that never ends holds up no other" {
   // More spinning runs than any machine here has cores, each ending at its
   // deadline of 1.5 s, and echo runs asked for beside them.

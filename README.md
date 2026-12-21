@@ -74,8 +74,8 @@ type GuestUsage = { cpu_us: Int, memory_peak_bytes: Int, memory_limit_hit: Bool 
 - `cpu_us`: the CPU time of the thread that ran the guest, in microseconds,
   from its instantiation to its end. Compiling and linking are before it and
   not counted, nor what the host does for the guest on other threads. `run`
-  and `invoke` run the guest on one thread, the calling one unless an `invoke`
-  waited for its turn. `run_with`, `invoke_with`
+  and `invoke` run the guest on one thread, the calling one, an `invoke`
+  that waited for its turn too. `run_with`, `invoke_with`
   and `handle` run it on the calling thread between the policy's answers,
   and count only that: the policy's own time is not the guest's. `run` and
   `run_with` drive the guest's sockets and timers on that thread too, with

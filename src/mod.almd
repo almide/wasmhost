@@ -486,7 +486,7 @@ effect fn prepare(wasm: Bytes, c: GuestCommand, slots: Int) -> Result[GuestFit, 
   else err("wasmhost.prepare: ${text}")
 }
 
-/// Runs the prepared guest g to its end in a fresh instance, with no network. As many runs of prepared guests go on at once as there are cores (one more when none has started or ended for 10 ms); one that waits is run on a thread of wasmhost's, any other on the calling thread. err when the run cannot start.
+/// Runs the prepared guest g to its end in a fresh instance, with no network. As many runs of prepared guests go on at once as there are cores (one more when none has started or ended for 10 ms); each runs on the calling thread, one that waits for its turn too. err when the run cannot start.
 effect fn invoke(g: Guest, call: GuestCall) -> Result[GuestInvoked, String] = {
   check_call("wasmhost.invoke", g, call)!
   // A prepared guest may share this program's stdout: what the program wrote comes first.
