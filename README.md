@@ -256,6 +256,12 @@ effect fn main() -> Unit = {
   policy. An instance whose request did not end with a whole response is
   dropped. A 0.2 handler, and one whose command captures its output, always
   has a fresh instance.
+- `handle_stepped(handler, request, sockets, lookups)` hands a request in
+  as `handle` does, and `step_handler` brings each question its network asks
+  to the program's own loop, as `invoke_stepped` and `step` do for a prepared
+  guest: an http server's handler can keep no `var` across a policy's
+  functions (E008), and a loop's variables are its own. The last step is
+  `HandlerEnds` with what `handle` would have answered.
 - `stop_handler(handler)` stops it: a later `handle` is `err`, and requests
   already in it end as they would have.
 - The response's headers are the handler's, and the program decides what it
@@ -353,6 +359,10 @@ type GuestHandled = | Responded(GuestServed) | NoResponse(GuestRun) | HandlerBus
 
 effect fn prepare_handler(wasm: Bytes, c: GuestCommand, slots: Int, reuse: Bool) -> Result[Handler, String]
 effect fn handle(h: Handler, request: HandlerRequest, policy: GuestPolicy) -> Result[GuestHandled, String]
+mod type HandlerStepped
+type HandlerStep = | HandlerAsks(GuestQuestion) | HandlerEnds(GuestHandled)
+effect fn handle_stepped(h: Handler, request: HandlerRequest, sockets: Bool, lookups: Bool) -> Result[HandlerStepped, String]
+effect fn step_handler(s: HandlerStepped, answer: GuestAnswer?) -> Result[HandlerStep, String]
 effect fn stop_handler(h: Handler) -> Unit
 effect fn name_handler(h: Handler, name: String) -> Unit
 effect fn handler_named(name: String) -> Handler?

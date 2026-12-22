@@ -723,6 +723,57 @@ local fn handler_handle(h: Handler) -> Int = match h {
   Handler(n) => n,
 }
 
+// ── A served request whose questions the program takes itself ──
+// handle answers each question with a GuestPolicy's functions, which an
+// http server's handler can keep no `var` across (E008). handle_stepped
+// brings them to the program instead, as invoke_stepped does for a prepared
+// guest, so what one answer learns is the loop's own for the next.
+
+/// A request handed to a handler by handle_stepped, stepped to its end by step_handler. Only handle_stepped makes one.
+// The engine's handle (0: the handler had no slot free, and nothing ran),
+// and the call that started it, which its errors are told in.
+mod type HandlerStepped = (Int, String)
+
+/// What a step of a request handed to a handler brings: the next question its network asks, or how the request ended, as handle answers it.
+type HandlerStep = | HandlerAsks(GuestQuestion) | HandlerEnds(GuestHandled)
+
+/// Hands request to the handler h as handle does, its network's questions brought by step_handler instead of answered by a policy: sockets and lookups open them as a GuestPolicy's fields do. err when the request cannot start, as for handle.
+effect fn handle_stepped(h: Handler, request: HandlerRequest, sockets: Bool, lookups: Bool) -> Result[HandlerStepped, String] = {
+  guard request.method != "" else err("wasmhost.handle_stepped: the request has no method")
+  guard string.starts_with(request.target, "/") else err("wasmhost.handle_stepped: the target ${request.target} is not a path; it starts with /")
+  let authority = authority_of(request)
+  let headers = if has_host(request.headers) then request.headers else request.headers + [("host", authority)]
+  io.print("")
+  let started = __engine_handle(handler_handle(h), request.method, authority, request.target, names(headers), values(headers), request.body, sockets, lookups)
+  let (kind, handle, text, _, _) = frame_of(started)
+  if kind == 4 then ok(HandlerStepped((0, "wasmhost.handle_stepped")))
+  else if kind != 8 then err("wasmhost.handle_stepped: ${text}")
+  else ok(HandlerStepped((handle, "wasmhost.handle_stepped")))
+}
+
+/// Runs the request s on, on this thread, to its handler's next question or the request's end: answer is the answer to the question the step before brought (none for the first step). err when the run cannot go on.
+effect fn step_handler(s: HandlerStepped, answer: GuestAnswer?) -> Result[HandlerStep, String] = {
+  let (handle, call) = handler_stepped_parts(s)
+  guard handle != 0 else ok(HandlerEnds(HandlerBusy))
+  let f = __engine_step(handle, match answer {
+    some(a) => answer_cells(a),
+    none => bytes.new(),
+  })
+  let (kind, _, _, asked, _) = frame_of(f)
+  if kind == 9 then match question_of(asked) {
+    some(q) => ok(HandlerAsks(q)),
+    none => err("${call}: the engine asked a question of an unknown kind"),
+  }
+  else {
+    let done = handled(call, f)!
+    ok(HandlerEnds(done))
+  }
+}
+
+local fn handler_stepped_parts(s: HandlerStepped) -> (Int, String) = match s {
+  HandlerStepped((handle, call)) => (handle, call),
+}
+
 local fn has_host(headers: List[(String, String)]) -> Bool =
   list.any(headers, (pair) => string.to_lower(pair.0) == "host")
 

@@ -88,6 +88,70 @@ test "a handler's outgoing request is asked of the policy on this thread" {
   assert(string.starts_with(told(refused, ""), "502 not fetched"))
 }
 
+/// A request handed in by handle_stepped, each question answered in this loop: what the answers learn is its own variables.
+effect fn stepped(h: wasmhost.Handler, r: wasmhost.HandlerRequest, answer: String) -> (wasmhost.GuestHandled, List[String]) = {
+  let s = wasmhost.handle_stepped(h, r, false, false)!
+  var asked: List[String] = []
+  var next = wasmhost.step_handler(s, none)!
+  var ended: wasmhost.GuestHandled = HandlerBusy
+  var going = true
+  while going {
+    match next {
+      HandlerEnds(e) => {
+        ended = e
+        going = false
+      },
+      HandlerAsks(q) => {
+        let reply = match q {
+          AskRequest(got) => {
+            asked = asked + ["${got.method} ${got.host}${got.path}"]
+            RequestIs(Answer(wasmhost.GuestResponse { status: 203, headers: [], body: bytes.from_string(answer) }))
+          },
+          TellSent(_, _) => Noted,
+          AskSocket(_, _, _) => SocketIs(Deny),
+          AskLookup(_) => LookupIs(none),
+        }
+        next = wasmhost.step_handler(s, some(reply))!
+      },
+    }
+  }
+  (ended, asked)
+}
+
+test "a request handed in by handle_stepped brings its questions to the loop that steps it" {
+  for reuse in [false, true] {
+    let h = wasmhost.prepare_handler(guest("web")!, wasmhost.GuestCommand {}, 1, reuse)!
+    for name in ["first", "second"] {
+      let (handled, asked) = stepped(h, get("/fetch", [("x-target", "http://${name}.test/x")]), name)!
+      assert_eq(told(handled, ""), "200 203 ${name}")
+      assert_eq(asked, ["GET ${name}.test/x"])
+    }
+    // A request that asks nothing ends at its first step.
+    let (plain, none_asked) = stepped(h, { ...get("/plain", [("x-in", "in")]), method: "POST", body: bytes.from_string("b") }, "")!
+    assert_eq(told(plain, "x-seen"), "200 POST /plain b [in]")
+    assert_eq(none_asked, [])
+    // While one holds the handler's one slot, another is busy and runs nothing.
+    let held = wasmhost.handle_stepped(h, get("/fetch", [("x-target", "http://held.test/")]), false, false)!
+    let first = wasmhost.step_handler(held, none)!
+    let busy = wasmhost.handle_stepped(h, get("/next", []), false, false)!
+    assert_eq(match wasmhost.step_handler(busy, none)! {
+      HandlerEnds(e) => told(e, ""),
+      HandlerAsks(_) => "asked",
+    }, "busy")
+    assert_eq(match first {
+      HandlerAsks(AskRequest(got)) => got.host,
+      _ => "-",
+    }, "held.test")
+    let last = wasmhost.step_handler(held, some(RequestIs(Refuse)))!
+    assert(match last {
+      HandlerEnds(e) => string.starts_with(told(e, ""), "502 not fetched"),
+      HandlerAsks(_) => false,
+    })
+    wasmhost.stop_handler(h)!
+    assert(result.is_err(wasmhost.handle_stepped(h, get("/after", []), false, false)))
+  }
+}
+
 test "a request the policy forwards is sent on to the addresses it gives" {
   let (child, port) = server()!
   let h = web(wasmhost.GuestCommand {}, 0)!
