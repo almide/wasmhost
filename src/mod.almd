@@ -792,8 +792,7 @@ local fn handled(call: String, f: Bytes) -> Result[GuestHandled, String] = {
   if kind == 10 then {
     var at = 0
     for _ in 0..<8 {
-      let (_, next) = cell_at(f, at)
-      at = next
+      at = skip_at(f, at)
     }
     let (names, p1) = texts_at(f, at)
     let (values, p2) = texts_at(f, p1)
@@ -824,12 +823,14 @@ local fn cell_at(f: Bytes, pos: Int) -> (Bytes, Int) = {
   (bytes.slice(f, pos + 8, pos + 8 + n), pos + 8 + n)
 }
 
-local fn number_of(cell: Bytes) -> Int = bytes.try_get_int(cell, 0, I64Le) ?? 0
 
 local fn int_at(f: Bytes, pos: Int) -> (Int, Int) = {
-  let (cell, next) = cell_at(f, pos)
-  (number_of(cell), next)
+  let n = bytes.try_get_int(f, pos, I64Le) ?? 0
+  (if n >= 8 then bytes.try_get_int(f, pos + 8, I64Le) ?? 0 else 0, pos + 8 + n)
 }
+
+// Where the cell at pos ends, read with no copy of it.
+local fn skip_at(f: Bytes, pos: Int) -> Int = pos + 8 + (bytes.try_get_int(f, pos, I64Le) ?? 0)
 
 local fn text_at(f: Bytes, pos: Int) -> (String, Int) = {
   let (cell, next) = cell_at(f, pos)
@@ -868,12 +869,12 @@ local fn text_cells(texts: List[String]) -> Bytes = list.fold(
 )
 
 local fn frame_of(f: Bytes) -> (Int, Int, String, Bytes, Bytes) = {
-  let (kind, p1) = cell_at(f, 0)
-  let (number, p2) = cell_at(f, p1)
+  let (kind, p1) = int_at(f, 0)
+  let (number, p2) = int_at(f, p1)
   let (said, p3) = cell_at(f, p2)
   let (written, p4) = cell_at(f, p3)
   let (warned, _) = cell_at(f, p4)
-  (number_of(kind), number_of(number), bytes.to_string(said) ?? "", written, warned)
+  (kind, number, if bytes.len(said) == 0 then "" else bytes.to_string(said) ?? "", written, warned)
 }
 
 /// What a kind of ending and its number and text mean.
@@ -888,8 +889,7 @@ local fn ending(kind: Int, number: Int, text: String) -> GuestEnd = match kind {
 local fn usage_of(f: Bytes) -> GuestUsage = {
   var at = 0
   for _ in 0..<5 {
-    let (_, next) = cell_at(f, at)
-    at = next
+    at = skip_at(f, at)
   }
   let (cpu, p1) = int_at(f, at)
   let (peak, p2) = int_at(f, p1)
