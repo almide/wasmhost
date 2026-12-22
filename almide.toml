@@ -17,7 +17,10 @@ version = "0.2.0"
 # guest and the name compiled code is kept under, and rustix for the user a
 # kept file must belong to and the CPU time of the thread that ran a guest;
 # futures-channel for the oneshot channel
-# wasmtime-wasi-http's handler answers a served request's response on.
+# wasmtime-wasi-http's handler answers a served request's response on;
+# hyper's server and tokio's signals for a handler wasmhost serves on an
+# address the program gives (native/wasmhost_engine/server.rs), which stops
+# at SIGINT or SIGTERM when the program asks it to.
 # wasmtime-wasi-http is taken without
 # `default-send-request`: a guest's request leaves only as the program says,
 # to the addresses it gives.
@@ -25,10 +28,10 @@ version = "0.2.0"
 wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "runtime", "component-model", "component-model-async", "threads", "std"] }
 wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p1", "p2", "p3"] }
 wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p2", "p3", "component-model-async"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "macros", "sync", "signal"] }
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 webpki-roots = "0.26"
@@ -41,12 +44,14 @@ libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["ml
 # FS.write; which ones is the program's to say, since the package computes
 # none), this program's stdout, flushed before a guest that shares it writes
 # (IO.stdout), a guest's run (Wasm), the requests a run_with policy forwards
-# (Net.fetch, to addresses the policy gives, so no place is named here), and
-# its own native code ("."). A program that depends on wasmhost grants these
+# (Net.fetch, to addresses the policy gives, so no place is named here), the
+# address serve_handler listens on, judged by listening there first
+# (Net.listen; which one is the program's to say), and its own native code
+# ("."). A program that depends on wasmhost grants these
 # under its own [permissions] and [permissions.of.wasmhost], with the
 # directories it means.
 [permissions]
-allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Net.listen", "Wasm"]
 native = ["."]
 fs = { read = ["*"], write = ["*"] }
 net = []

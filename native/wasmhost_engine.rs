@@ -24,6 +24,8 @@
 // - usage.rs     what a run used: its thread's CPU time, its peak memory
 // - tls_offer.rs the TLS offer of Almide's `http` client, for a request sent
 // - handler.rs   a wasi:http handler, one request at a time
+// - server.rs    a wasi:http handler served on an address by hyper, its
+//                questions and failed requests the program's to answer
 //
 // A run with a network asks questions (a socket use, a name, an outgoing
 // request, what became of one sent on); each waits until the program, on its
@@ -46,7 +48,11 @@
 // 8 started (number: the run's handle), 9 a question (number: its kind;
 // stdout: the question, as frame.rs writes it), 10 a handler's response
 // (number: its status; after what the run used, the header names, the header
-// values and the body).
+// values and the body), 11 a served request's head (number: its number;
+// text: the method; stdout: the target; stderr: the address it came from;
+// then the header names and values), 12 a served request that ended without
+// a response (number: its number; stdout: how its run ended, as a run's end
+// frame), 13 a server's end.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -81,6 +87,9 @@ const DOES_NOT_FIT: i64 = 7;
 const STARTED: i64 = 8;
 const ASKED: i64 = 9;
 const RESPONDED: i64 = 10;
+const ARRIVED: i64 = 11;
+const UNANSWERED: i64 = 12;
+const SERVER_STOPPED: i64 = 13;
 
 fn frame(kind: i64, number: i64, text: &str, out: &[u8], err: &[u8]) -> Vec<u8> {
     let mut f = Vec::new();
@@ -403,6 +412,8 @@ enum Answer {
 /// where its answer goes.
 enum Message {
     Ask(Call, tokio::sync::oneshot::Sender<Answer>),
+    /// What a server puts to the program besides its questions (server.rs).
+    Served(ServedEvent),
 }
 
 /// The guest's side of the channel to the program. Its clones share one
@@ -1443,6 +1454,7 @@ pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: 
 }
 
 include!("wasmhost_engine/handler.rs");
+include!("wasmhost_engine/server.rs");
 
 /// Compiles and links the wasi:http handler component `wasm` once, to serve
 /// requests under these settings by `handle`, at most `slots` at a time (0:
