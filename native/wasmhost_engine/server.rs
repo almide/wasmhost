@@ -221,25 +221,31 @@ async fn respond(serving: ProxyHandler<Serving>, request: hyper::Request<hyper::
 }
 
 /// A connection as hyper reads and writes it: tokio's socket, read through a
-/// buffer of the connection's own, so that nothing here is `unsafe`.
+/// buffer of the connection's own, as large as hyper's own read buffer, so
+/// that nothing here is `unsafe`. Its writes go out as hyper makes them, not
+/// held back for a segment's worth (TCP_NODELAY).
 struct Connection {
     stream: tokio::net::TcpStream,
-    scratch: Box<[u8]>,
+    scratch: Vec<u8>,
 }
 
-/// What one read of a connection takes at most: hyper's own read buffer.
-const READ_AT_ONCE: usize = 8192;
+/// The most one read of a connection takes.
+const READ_AT_MOST: usize = 1 << 20;
 
 impl Connection {
     fn of(stream: tokio::net::TcpStream) -> Connection {
-        Connection { stream, scratch: vec![0; READ_AT_ONCE].into_boxed_slice() }
+        let _ = stream.set_nodelay(true);
+        Connection { stream, scratch: Vec::new() }
     }
 }
 
 impl hyper::rt::Read for Connection {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: hyper::rt::ReadBufCursor<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let room = buf.remaining().min(this.scratch.len());
+        let room = buf.remaining().min(READ_AT_MOST);
+        if this.scratch.len() < room {
+            this.scratch.resize(room, 0);
+        }
         let mut read = tokio::io::ReadBuf::new(&mut this.scratch[..room]);
         ready!(tokio::io::AsyncRead::poll_read(Pin::new(&mut this.stream), cx, &mut read))?;
         buf.put_slice(read.filled());
