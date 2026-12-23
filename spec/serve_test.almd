@@ -11,6 +11,7 @@
 //              that repeats the request's x-in header
 // The far end of a request sent on is spec/guests/server.py on 127.0.0.1.
 import fs
+import http
 import process
 import self as wasmhost
 
@@ -254,4 +255,33 @@ test "a handler serves many requests quickly, with fresh instances and with reus
     println("handle (reuse ${if reuse then "on" else "off"}): ${int.to_string(each / 1000)} us a request")
     assert(each < 10000000)
   }
+}
+
+// wasmhost.serve_handler: the handler served by wasmhost's own server. A
+// request with no question for the program is answered with no step of this
+// thread's, so this thread can send it; the server's end is what next_served
+// brings after stop_server.
+fn served_told(e: wasmhost.ServedEvent) -> String = match e {
+  Arrived(_, head) => "arrived ${head.method} ${head.target}",
+  ServedAsks(_, _) => "asks",
+  Unanswered(_, _) => "unanswered",
+  ServerStopped => "stopped",
+}
+
+test "a handler wasmhost serves answers each request, with the headers its rule sets, until it is stopped" {
+  let h = reused(wasmhost.GuestCommand {}, 0)!
+  let s = wasmhost.serve_handler(h, "127.0.0.1", 47281, { ...wasmhost.ServeRule {}, set: [("x-set", "yes"), ("x-seen", "replaced")] })!
+  let posted = http.send(http.new_request("POST", "http://127.0.0.1:47281/echo?x=1", "hi", [("x-in", "one")]))!
+  assert_eq("${int.to_string(http.status(posted))} ${http.body(posted)} [${http.header(posted, "x-set") ?? "-"}] [${http.header(posted, "x-seen") ?? "-"}]", "200 POST /echo?x=1 hi [yes] [replaced]")
+  let again = http.send(http.new_request("GET", "http://127.0.0.1:47281/again", "", []))!
+  assert_eq("${int.to_string(http.status(again))} ${http.body(again)}", "200 GET /again ")
+  wasmhost.stop_server(s)!
+  assert_eq(served_told(wasmhost.next_served(s)!), "stopped")
+}
+
+test "a handler is not served where the program may not listen, nor on a port that is not one" {
+  let h = reused(wasmhost.GuestCommand {}, 0)!
+  assert(result.is_err(wasmhost.serve_handler(h, "127.0.0.1", 0, wasmhost.ServeRule {})))
+  assert(result.is_err(wasmhost.serve_handler(h, "127.0.0.1", 70000, wasmhost.ServeRule {})))
+  assert(result.is_err(wasmhost.serve_handler(h, "127.0.0.1", 47282, { ...wasmhost.ServeRule {}, set: [("", "x")] })))
 }

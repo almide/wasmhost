@@ -221,15 +221,27 @@ async fn respond(serving: ProxyHandler<Serving>, request: hyper::Request<hyper::
 }
 
 /// A connection as hyper reads and writes it: tokio's socket, read through a
-/// buffer of its own so that nothing here is `unsafe`.
-struct Connection(tokio::net::TcpStream);
+/// buffer of the connection's own, so that nothing here is `unsafe`.
+struct Connection {
+    stream: tokio::net::TcpStream,
+    scratch: Box<[u8]>,
+}
+
+/// What one read of a connection takes at most: hyper's own read buffer.
+const READ_AT_ONCE: usize = 8192;
+
+impl Connection {
+    fn of(stream: tokio::net::TcpStream) -> Connection {
+        Connection { stream, scratch: vec![0; READ_AT_ONCE].into_boxed_slice() }
+    }
+}
 
 impl hyper::rt::Read for Connection {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: hyper::rt::ReadBufCursor<'_>) -> Poll<std::io::Result<()>> {
-        let mut scratch = [0u8; 16384];
-        let room = buf.remaining().min(scratch.len());
-        let mut read = tokio::io::ReadBuf::new(&mut scratch[..room]);
-        ready!(tokio::io::AsyncRead::poll_read(Pin::new(&mut self.get_mut().0), cx, &mut read))?;
+        let this = self.get_mut();
+        let room = buf.remaining().min(this.scratch.len());
+        let mut read = tokio::io::ReadBuf::new(&mut this.scratch[..room]);
+        ready!(tokio::io::AsyncRead::poll_read(Pin::new(&mut this.stream), cx, &mut read))?;
         buf.put_slice(read.filled());
         Poll::Ready(Ok(()))
     }
@@ -237,11 +249,11 @@ impl hyper::rt::Read for Connection {
 
 impl hyper::rt::Write for Connection {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.get_mut().0), cx, buf)
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.get_mut().stream), cx, buf)
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.get_mut().0), cx, bufs)
+        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.get_mut().stream), cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -249,11 +261,11 @@ impl hyper::rt::Write for Connection {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().0), cx)
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().stream), cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().0), cx)
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().stream), cx)
     }
 }
 
@@ -283,7 +295,7 @@ async fn accept(listener: tokio::net::TcpListener, serving: ProxyHandler<Serving
                 let serving = serving.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |request| respond(serving.clone(), request, peer));
-                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(Connection(stream), service).await;
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(Connection::of(stream), service).await;
                 });
             }
             _ = &mut signalled => break,
