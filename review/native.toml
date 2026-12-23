@@ -12,7 +12,8 @@
 #   (almide/almide 678184cf97, reviewed there) without the served
 #   component, with the program's answers taken by `step` instead of called
 #   back, and the TLS offer copied verbatim; the crates are the ones that
-#   engine was built with, futures-channel, the oneshot channel
+#   engine was built with (hyper with its server, tokio with its signals,
+#   for server.rs), futures-channel, the oneshot channel
 #   wasmtime-wasi-http's handler answers a response on, and ring in place of
 #   sha2, for SHA-256 (crates that engine already linked; ring through
 #   rustls). handler.rs serves a wasi:http handler through
@@ -27,9 +28,20 @@
 #   started or ended for 10 ms (Turns); an invoke that waits is run by one of
 #   the runner threads those runs start, which stay for the next.
 #   digest is ring's SHA-256 of the bytes it is given.
+#   server.rs serves a prepared handler on the address the program gives,
+#   with hyper's HTTP/1.1 server and wasmtime-wasi-http's ProxyHandler on
+#   wasmtime-wasi's runtime (an instance of a WASI 0.3 handler taking
+#   requests side by side, as nautrahq/nautra's own server did). What it
+#   puts to the program (serve_handler, served_next and the answers) is a
+#   handler's questions, the requests it gave no response to, and with
+#   ask_each each request's head; it sends what the program answers and
+#   the handler's own responses, with the headers the program set, and
+#   decides nothing of them. tokio's signals stop it at SIGINT or SIGTERM
+#   only when the program asks. A connection is read through a buffer of
+#   its own, with no `unsafe`.
 #   Its one `unsafe` is the code loader, with the owner's ruling of
 #   2026-12-10 (runtime-unsafe-allowlist.toml); invoke_with, the handler,
-#   the connect and digest add none.
+#   the connect, digest and server.rs add none.
 # - contained: run, prepare, invoke, prepare_handler, stop_handler, name and
 #   named reach only what Wasm covers: a guest reaches what its command opens
 #   to it (its arguments, its environment, its stdin, this process's stdout
@@ -39,16 +51,20 @@
 #   invoke_with, handle and step add the program's network: the sockets and
 #   names its policy allows the guest (Wasm), and the requests its policy
 #   forwards, which the engine sends to the addresses the policy gives
-#   (Net.fetch). Nothing listens: the program's own server takes a handler's
-#   connections. digest reaches nothing: it hashes the bytes it is given.
+#   (Net.fetch). serve_handler listens on the one address the program
+#   gives, and only after src/mod.almd has listened there with
+#   net.tcp_listen and let it go, so the program's [permissions] judge the
+#   address (Net.listen); the connections it takes there reach the handler
+#   and, for their heads, the program. digest reaches nothing: it hashes
+#   the bytes it is given.
 #   Nothing else is reached.
 #
 # The record is not signed yet: `--profile critical` admits it only once a
 # key its [trust] accepts has signed it (scripts/sign-review-record.py in
 # almide/almide).
 unit = "native"
-native_tree = "h1:TIBthBFvYGzP5P9t24WoN6uRXpHXZht6U6N+EFZDb7Y="
-native_lock = "sha256:a15a3f03f355ab7293b79443c2307f8348aaa92b2232328a5007495910a43d46"
+native_tree = "h1:LMFukQa083g5a1I25hZBKYxF0QXSArmmOHfBjVWxRUA="
+native_lock = "sha256:7198808e86c011c7403e4d46fc19bc39ca9c8ecae929a3b2b3929bae4cf55939"
 
 [[fn]]
 file = "src/mod.almd"
@@ -110,6 +126,36 @@ file = "src/mod.almd"
 name = "__engine_named"
 decl = "sha256:f0500ead1f71777d44b346cdfbce9b0a795d438c26daf476b1396c4f2d3a275e"
 
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_serve_handler"
+decl = "sha256:3d768ed07a1ca84affa34831b1596ee4a877e6e3c76ca1dfa0b7846ca46de58b"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_served_next"
+decl = "sha256:2e406b4a5a9621f00da04275e39ad155bbdafdf1aae026bfb60d3f66de54b3e9"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_served_answer"
+decl = "sha256:56cb186ded1ab84ecdf02d915c2b52a754d7c76952428bad22451e702c6b4c2e"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_served_respond"
+decl = "sha256:600da8c3c66c8a4c682105b223e8b0f7bd31fa4616f7a7728072c42ca65f29d2"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_served_pass"
+decl = "sha256:8f870b98b4bfbd7cc213684d6e8d2e7e53705e271f8c4de8c36b3bd91bbcaf3d"
+
+[[fn]]
+file = "src/mod.almd"
+name = "__engine_served_stop"
+decl = "sha256:00c3ad641df2df7f23459bcd410bc8d0c8edae001bfa9103bcb86e8a934e64e4"
+
 [[crate]]
 name = "futures-channel"
 version = "0.3.34"
@@ -135,7 +181,7 @@ default_features = true
 name = "hyper"
 version = "1.13.1"
 checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
-features = ["client", "http1"]
+features = ["client", "http1", "server"]
 default_features = true
 
 [[crate]]
@@ -170,7 +216,7 @@ default_features = false
 name = "tokio"
 version = "1.54.2"
 checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
-features = ["macros", "net", "rt-multi-thread", "sync", "time"]
+features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"]
 default_features = true
 
 [[crate]]
