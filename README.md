@@ -274,6 +274,56 @@ a prepared guest or handler is found by a name: `name_guest(guest, name)` and
 `guest_named(name)`, `name_handler(handler, name)` and `handler_named(name)`.
 A name given again moves to the new one; a stopped handler loses its name.
 
+## A wasi:http handler wasmhost serves itself
+
+`serve_handler` serves a prepared handler on an address of this machine with
+wasmhost's own server: hyper reads each request and hands it to the handler,
+and an instance of a WASI 0.3 handler prepared with `reuse` takes requests
+side by side (a 0.2 handler, or one prepared without `reuse`, has an
+instance a request). What is the program's to decide reaches it on its own
+thread, by `next_served`, and nothing else does:
+
+```almide
+effect fn main() -> Unit = {
+  let h = wasmhost.prepare_handler(fs.read_bytes("web.wasm")!, wasmhost.GuestCommand { timeout_ms: 5000 }, 0, true)!
+  let s = wasmhost.serve_handler(h, "127.0.0.1", 8080, { ...wasmhost.ServeRule {}, set: [("x-content-type-options", "nosniff")], stop_on_signal: true })!
+  var going = true
+  while going {
+    match wasmhost.next_served(s)! {
+      ServedAsks(q, asked) => wasmhost.answer_served_question(q, my_answer(asked))!,
+      Unanswered(r, run) => wasmhost.answer_served(r, wasmhost.GuestResponse { status: 500, headers: [], body: bytes.new() })!,
+      Arrived(r, head) => wasmhost.pass_served(r)!,
+      ServerStopped => { going = false },
+    }
+  }
+}
+```
+
+- `serve_handler(handler, address, port, rule)` listens on `address` and
+  `port` with `net.tcp_listen` first and lets it go, so `[permissions]`
+  judges the address as it judges any listen; then wasmhost listens there.
+  `rule.set` is the headers set on every response the handler gives, in place
+  of any of the same name; `rule.sockets` and `rule.lookups` open each
+  instance's network as a `GuestPolicy`'s fields do; with
+  `rule.stop_on_signal`, SIGINT and SIGTERM stop the server. A handler whose
+  command captures its output is refused: a served handler writes to this
+  process's stdout and stderr.
+- `next_served` waits for the next of: `ServedAsks(question, asked)`, a
+  question an instance's network asks, which `answer_served_question` answers
+  (the questions of every request come to this one thread, one at a time, so
+  what one answer learns is the loop's for the next); `Unanswered(request,
+  run)`, a request the handler gave no response to (a trap, its deadline, its
+  fuel) and how its run ended, which `answer_served` answers with the response
+  the program chooses; `Arrived(request, head)`, with `rule.ask_each`, a
+  request's method, target, headers and peer address before the handler sees
+  it, which `pass_served` hands on and `answer_served` answers instead; and
+  `ServerStopped`, after `stop_server` or a signal.
+- A response the handler gives is sent as the handler gave it, streamed, with
+  `rule.set` set on it; its request's body is streamed to the handler as it
+  arrives. The request's URL is `http://`, the authority its `Host` header or
+  else the address served on. The command's deadline, fuel and memory
+  ceiling hold for each instance, the deadline for each request.
+
 ## Compiled code kept on disk
 
 Compiling is most of a large guest's start. With `compiled_dir`, the code
@@ -366,6 +416,20 @@ effect fn step_handler(s: HandlerStepped, answer: GuestAnswer?) -> Result[Handle
 effect fn stop_handler(h: Handler) -> Unit
 effect fn name_handler(h: Handler, name: String) -> Unit
 effect fn handler_named(name: String) -> Handler?
+
+mod type HandlerServer
+type ServeRule = { ask_each: Bool = false, set: List[(String, String)] = [], sockets: Bool = false, lookups: Bool = false, stop_on_signal: Bool = false }
+mod type ServedRequest
+mod type ServedQuestion
+type ServedHead = { method: String, target: String, headers: List[(String, String)], peer: String }
+type ServedEvent = | Arrived(ServedRequest, ServedHead) | ServedAsks(ServedQuestion, GuestQuestion) | Unanswered(ServedRequest, GuestRun) | ServerStopped
+
+effect fn serve_handler(h: Handler, address: String, port: Int, rule: ServeRule) -> Result[HandlerServer, String]
+effect fn next_served(s: HandlerServer) -> Result[ServedEvent, String]
+effect fn pass_served(r: ServedRequest) -> Unit
+effect fn answer_served(r: ServedRequest, response: GuestResponse) -> Result[Unit, String]
+effect fn answer_served_question(q: ServedQuestion, a: GuestAnswer) -> Unit
+effect fn stop_server(s: HandlerServer) -> Unit
 ```
 
 `run` and `run_with` are `ok` for every ending, a trap included. They are

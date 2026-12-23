@@ -23,6 +23,7 @@
 import fs
 import hex
 import io
+import net
 
 /// A guest's settings. Each field opens one thing and its default opens nothing: no arguments (args[0] is the guest's own name), no environment, a closed stdin, no directory (dirs takes preopen_read / preopen_write values), no limit. capture 0 gives the guest this process's stdout and stderr; above 0 each is kept, up to that many bytes, and returned. memory_bytes, fuel and timeout_ms 0 mean no ceiling. compiled_dir keeps the guest's compiled code in a directory of this machine (its guest path is not used), so the next program that runs the guest loads it instead of compiling it: from preopen_write, loaded and kept; from preopen_read, only loaded. Code is loaded only from a directory and a file that are this user's and nobody else's to write. workdir (empty: none) is the directory the guest starts in, an absolute guest path, where a relative path it opens is found: told to it as PWD (which Go and Almide programs read) and, to a component, as initial-cwd; it opens nothing, so it is a directory of dirs for the guest to reach it.
 type GuestCommand = {
@@ -810,6 +811,126 @@ local fn handled(call: String, f: Bytes) -> Result[GuestHandled, String] = {
   }
 }
 
+// ── A wasi:http handler served by wasmhost on an address ──
+// wasmhost listens on the address the program names, reads each request
+// itself and hands it to the handler; an instance of a WASI 0.3 handler takes
+// requests side by side. What is the program's to decide reaches it on its
+// own thread, by next_served: each question a handler's network asks, each
+// request the handler gave no response to, and, when the rule asks for them,
+// each request's head before the handler sees it. A response the handler
+// gives is sent as it is, with the headers the rule sets on it.
+
+/// A handler served on an address by serve_handler. Only serve_handler makes one.
+mod type HandlerServer = Int
+
+/// How serve_handler serves: ask_each brings each request's head by next_served before the handler sees it (pass_served hands it on, answer_served answers it instead); set is the headers set on every response the handler gives, in place of any of the same name; sockets and lookups open each instance's network as a GuestPolicy's fields do, each use a question next_served brings; stop_on_signal stops the server at SIGINT or SIGTERM.
+type ServeRule = { ask_each: Bool = false, set: List[(String, String)] = [], sockets: Bool = false, lookups: Bool = false, stop_on_signal: Bool = false }
+
+/// A request a server took, waiting for the program's answer. Only next_served makes one.
+// The server's handle and the request's number.
+mod type ServedRequest = (Int, Int)
+
+/// A question a served handler's network asks, waiting for its answer. Only next_served makes one.
+mod type ServedQuestion = (Int, Int)
+
+/// A request's head as the server read it: its method, its target (the path and the query), its headers and the address and port it came from.
+type ServedHead = { method: String, target: String, headers: List[(String, String)], peer: String }
+
+/// What next_served brings: a request's head (with ask_each), a question one of the handler's instances asks, a request the handler gave no response to and how its run ended, or the server's end.
+type ServedEvent =
+  | Arrived(ServedRequest, ServedHead)
+  | ServedAsks(ServedQuestion, GuestQuestion)
+  | Unanswered(ServedRequest, GuestRun)
+  | ServerStopped
+
+/// Serves the handler h on address and port (an IP address, and a port from 1 to 65535) until stop_server, or a signal with rule.stop_on_signal: each request it reads is handed to h, as rule says. The address is listened on first as net.tcp_listen does, so [permissions] refuses one it does not grant. err when it cannot be served there.
+effect fn serve_handler(h: Handler, address: String, port: Int, rule: ServeRule) -> Result[HandlerServer, String] = {
+  guard port >= 1 and port <= 65535 else err("wasmhost.serve_handler: the port ${int.to_string(port)} is not from 1 to 65535")
+  guard list.all(rule.set, (pair) => pair.0 != "" and not string.contains(pair.0, "\u{0}") and not string.contains(pair.1, "\u{0}")) else err("wasmhost.serve_handler: a header set on responses has no name, or holds a NUL")
+  let listener = net.tcp_listen(address, port) |> result.map_err((e) => "wasmhost.serve_handler: ${e}")!
+  io.close(listener)!
+  // A handler that shares this program's stdout writes after it.
+  io.print("")
+  let f = __engine_serve_handler(handler_handle(h), address, port, rule.ask_each, names(rule.set), values(rule.set), rule.sockets, rule.lookups, rule.stop_on_signal)
+  let (kind, number, text, _, _) = frame_of(f)
+  if kind == 6 then ok(HandlerServer(number)) else err("wasmhost.serve_handler: ${text}")
+}
+
+/// Waits on this thread for what the server s has next for the program. err when what the engine brings cannot be read.
+effect fn next_served(s: HandlerServer) -> Result[ServedEvent, String] = {
+  let handle = server_handle(s)
+  let f = __engine_served_next(handle)
+  let (kind, number, text, written, warned) = frame_of(f)
+  if kind == 9 then {
+    var at = 0
+    for _ in 0..<5 {
+      at = skip_at(f, at)
+    }
+    let (asked, _) = int_at(f, at)
+    match question_of(written) {
+      some(q) => ok(ServedAsks(ServedQuestion((handle, asked)), q)),
+      none => err("wasmhost.next_served: the engine asked a question of an unknown kind"),
+    }
+  } else if kind == 11 then {
+    var at = 0
+    for _ in 0..<5 {
+      at = skip_at(f, at)
+    }
+    let (names, p1) = texts_at(f, at)
+    let (values, _) = texts_at(f, p1)
+    ok(Arrived(ServedRequest((handle, number)), ServedHead {
+      method: text,
+      target: bytes.to_string(written) ?? "/",
+      headers: list.zip(names, values),
+      peer: bytes.to_string(warned) ?? "",
+    }))
+  } else if kind == 12 then {
+    let run = finished("wasmhost.next_served", written)!
+    ok(Unanswered(ServedRequest((handle, number)), run))
+  } else if kind == 13 then ok(ServerStopped)
+  else err("wasmhost.next_served: the engine answered an unknown kind ${int.to_string(kind)}")
+}
+
+/// Hands the request r to the server's handler, as its rule says.
+effect fn pass_served(r: ServedRequest) -> Unit = {
+  let (handle, number) = served_parts(r)
+  let _ = __engine_served_pass(handle, number)
+  ()
+}
+
+/// Answers the request r with response, in place of the handler's. err when response is not one HTTP can send (a status outside 100 to 999, a header that is not one).
+effect fn answer_served(r: ServedRequest, response: GuestResponse) -> Result[Unit, String] = {
+  let (handle, number) = served_parts(r)
+  let f = __engine_served_respond(handle, number, response.status, names(response.headers), values(response.headers), response.body)
+  let (kind, _, text, _, _) = frame_of(f)
+  if kind == 5 then err("wasmhost.answer_served: ${text}") else ok(())
+}
+
+/// Gives the question q its answer, of its kind as step takes one; an answer of another kind refuses.
+effect fn answer_served_question(q: ServedQuestion, a: GuestAnswer) -> Unit = {
+  let (handle, number) = served_parts_q(q)
+  let _ = __engine_served_answer(handle, number, answer_cells(a))
+  ()
+}
+
+/// Stops the server s taking connections; next_served then brings ServerStopped.
+effect fn stop_server(s: HandlerServer) -> Unit = {
+  let _ = __engine_served_stop(server_handle(s))
+  ()
+}
+
+local fn server_handle(s: HandlerServer) -> Int = match s {
+  HandlerServer(n) => n,
+}
+
+local fn served_parts(r: ServedRequest) -> (Int, Int) = match r {
+  ServedRequest(parts) => parts,
+}
+
+local fn served_parts_q(q: ServedQuestion) -> (Int, Int) = match q {
+  ServedQuestion(parts) => parts,
+}
+
 // ── What the engine answers ──
 // One frame of cells, each an i64 LE length and that many bytes: the kind and
 // a number as eight-byte i64 LE cells, then a text, stdout and stderr, and
@@ -957,3 +1078,27 @@ local fn __engine_name(kind: Int, name: String, handle: Int) -> Bytes = _
 @category("Wasm")
 @extern(rust, "wasmhost_engine", "named")
 local fn __engine_named(kind: Int, name: String) -> Bytes = _
+
+@category("Wasm", "Net.listen", "Net.fetch")
+@extern(rust, "wasmhost_engine", "serve_handler")
+local fn __engine_serve_handler(handle: Int, address: String, port: Int, ask_each: Bool, set_names: List[String], set_values: List[String], sockets: Bool, lookups: Bool, on_signal: Bool) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "served_next")
+local fn __engine_served_next(handle: Int) -> Bytes = _
+
+@category("Wasm", "Net.fetch")
+@extern(rust, "wasmhost_engine", "served_answer")
+local fn __engine_served_answer(handle: Int, number: Int, answer: Bytes) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "served_respond")
+local fn __engine_served_respond(handle: Int, number: Int, status: Int, header_names: List[String], header_values: List[String], body: Bytes) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "served_pass")
+local fn __engine_served_pass(handle: Int, number: Int) -> Bytes = _
+
+@category("Wasm")
+@extern(rust, "wasmhost_engine", "served_stop")
+local fn __engine_served_stop(handle: Int) -> Bytes = _
