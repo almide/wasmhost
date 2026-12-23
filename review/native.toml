@@ -28,6 +28,12 @@
 #   started or ended for 10 ms (Turns); an invoke that waits is run by one of
 #   the runner threads those runs start, which stay for the next.
 #   digest is ring's SHA-256 of the bytes it is given.
+#   embed.rs is called by a program's own native code, not by src/mod.almd:
+#   it makes an engine of wasmhost's settings (tail calls, and inlined code
+#   with no address map or unwind tables when asked), and runs a core module
+#   the program compiled for it, with the program's store data, limiter and
+#   host functions, under the fuel and the deadline every run has, on
+#   wasmtime-wasi's runtime; it loads no code itself.
 #   server.rs serves a prepared handler on the address the program gives,
 #   with hyper's HTTP/1.1 server and wasmtime-wasi-http's ProxyHandler on
 #   wasmtime-wasi's runtime (an instance of a WASI 0.3 handler taking
@@ -41,7 +47,7 @@
 #   its own, with no `unsafe`.
 #   Its one `unsafe` is the code loader, with the owner's ruling of
 #   2026-12-10 (runtime-unsafe-allowlist.toml); invoke_with, the handler,
-#   the connect, digest and server.rs add none.
+#   the connect, digest, embed.rs and server.rs add none.
 # - contained: run, prepare, invoke, prepare_handler, stop_handler, name and
 #   named reach only what Wasm covers: a guest reaches what its command opens
 #   to it (its arguments, its environment, its stdin, this process's stdout
@@ -57,6 +63,9 @@
 #   address (Net.listen); the connections it takes there reach the handler
 #   and, for their heads, the program. digest reaches nothing: it hashes
 #   the bytes it is given.
+#   embed.rs reaches what the program's own native code hands it: the
+#   module, the store's data and the host functions it registers, which are
+#   that program's native code and are reviewed with it.
 #   Nothing else is reached.
 #
 # The record is not signed yet: `--profile critical` admits it only once a
