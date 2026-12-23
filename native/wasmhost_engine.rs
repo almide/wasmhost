@@ -24,6 +24,8 @@
 // - usage.rs     what a run used: its thread's CPU time, its peak memory
 // - tls_offer.rs the TLS offer of Almide's `http` client, for a request sent
 // - handler.rs   a wasi:http handler, one request at a time
+// - embed.rs     a core module whose imports the program's own native code
+//                provides, run on an engine and a store made here
 //
 // A run with a network asks questions (a socket use, a name, an outgoing
 // request, what became of one sent on); each waits until the program, on its
@@ -251,17 +253,23 @@ fn shared_engine(ceilings: Ceilings) -> Result<Engine, String> {
     }
     let engine = Engine::new(&engine_config(ceilings)).map_err(|error| format!("engine setup failed: {error}"))?;
     if ceilings.epoch {
-        let ticking = engine.weak();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(TICK);
-            match ticking.upgrade() {
-                Some(engine) => engine.increment_epoch(),
-                None => return,
-            }
-        });
+        tick(&engine);
     }
     engines.insert(ceilings, engine.clone());
     Ok(engine)
+}
+
+/// One thread that advances the engine's epoch every `TICK` for as long as
+/// the engine lives.
+fn tick(engine: &Engine) {
+    let ticking = engine.weak();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(TICK);
+        match ticking.upgrade() {
+            Some(engine) => engine.increment_epoch(),
+            None => return,
+        }
+    });
 }
 
 fn held<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1443,6 +1451,7 @@ pub fn invoke_with(handle: i64, stdin: &[u8], env_names: &[String], env_values: 
 }
 
 include!("wasmhost_engine/handler.rs");
+include!("wasmhost_engine/embed.rs");
 
 /// Compiles and links the wasi:http handler component `wasm` once, to serve
 /// requests under these settings by `handle`, at most `slots` at a time (0:
